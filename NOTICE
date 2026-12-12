@@ -1,0 +1,29 @@
+Cetone
+Copyright 2026 Cetone contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+This product includes software developed by third parties:
+
+---------------------------------------------------------------------------
+ContractsLibrary (input-output-hk/contracts-library)
+  - contracts-library-aiken v0.2.0
+  - @contracts-library/meshjs 0.2.0
+  License: Apache-2.0
+  https://github.com/input-output-hk/contracts-library
+
+MeshJS (@meshsdk/core, @meshsdk/core-cst)
+  License: Apache-2.0
+  https://github.com/MeshJS/mesh
+
+Aiken standard library (aiken-lang/stdlib)
+  License: Apache-2.0
+  https://github.com/aiken-lang/stdlib
+
+SLH-DSA / post-quantum reference material under third_party/slh-dsa/
+  See third_party/slh-dsa/LICENSE and third_party/slh-dsa/NOTICE
+
+cardano-init scaffold
+  https://github.com/input-output-hk/cardano-init
+---------------------------------------------------------------------------
