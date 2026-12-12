@@ -1,0 +1,16 @@
+# Frontend component (Vite + React)
+# Part of cetone
+
+install:
+    npm install
+
+build:
+    @if [ ! -d node_modules ]; then npm install; fi
+    npm run build
+
+dev:
+    @if [ ! -d node_modules ]; then npm install; fi
+    npm run dev
+
+clean:
+    rm -rf dist
