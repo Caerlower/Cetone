@@ -1,12 +1,8 @@
-# On-chain component (Aiken + contracts-library, beta)
+# On-chain component (Aiken + ContractsLibrary)
 # Part of cetone
 #
-# The Settings validator the gift card reads is not built here: it ships
-# precompiled in @contracts-library/meshjs. Deploy and update it from the
-# off-chain component (from the project root):
-#   just -f off-chain/Justfile settings-init
-#   just -f off-chain/Justfile pause
-#   just -f off-chain/Justfile unpause
+# ContractsLibrary Aiken package version must match @contracts-library/meshjs
+# in ../off-chain/package.json.
 
 build:
     @aiken build
