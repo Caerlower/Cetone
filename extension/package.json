@@ -1,0 +1,20 @@
+{
+  "name": "cetone-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@meshsdk/core": "2.0.1",
+    "@meshsdk/core-cst": "2.0.1",
+    "buffer": "^6.0.3",
+    "cetone-off-chain": "file:../off-chain"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}
