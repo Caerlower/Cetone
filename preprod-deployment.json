@@ -1,0 +1,162 @@
+{
+  "network": "cardano-preprod",
+  "deployedAt": "2026-12-11T14:55:23.004Z",
+  "epoch": 330,
+  "protocolVersion": "11.0",
+  "accounts": {
+    "everydayAddress": "addr_test1qrfa99qta5cpm6wf6v8cr23j6fwzhrqj8uqnnltqswf2r9saqac59huv820u08vlfntd92j0qraex5z7ad27829dcekqs6w9sz",
+    "protectedAddress": "addr_test1wp2c5hz880w7qsyrltgrhrfvat5wk35a0psh6se78t6uvgsa9x8ra",
+    "pqCredentialScriptHash": "2afa5b4d848a9842c26f2d595cbcf49097bf57b0436dbf12b179f87e",
+    "pqSmartWalletScriptHash": "558a5c473bdde04083fad03b8d2ceae8eb469d78617d433e3af5c622",
+    "pqSmartWalletPolicyId": "558a5c473bdde04083fad03b8d2ceae8eb469d78617d433e3af5c622",
+    "walletTokenName": "CETONE",
+    "seedUtxo": "9f4adb18cc0f4ee4c97981b2a077cca8cb128cfc1372695642e50dd52f0c5281#0",
+    "recipientHandle": "$test",
+    "recipientAddress": "addr_test1qpz3qjc02ggpq3trzmfmr3rwe208gt35599eu97ezt7n4dr0hgpfq32uq98pgt6j4cqhxm6xwev47gm5g5yegcxkjklqud6xal"
+  },
+  "transactions": {
+    "registerPqCredential": {
+      "txHash": "9f4adb18cc0f4ee4c97981b2a077cca8cb128cfc1372695642e50dd52f0c5281",
+      "url": "https://preprod.cardanoscan.io/transaction/9f4adb18cc0f4ee4c97981b2a077cca8cb128cfc1372695642e50dd52f0c5281",
+      "sizeBytes": 11544,
+      "feeLovelace": "1041231",
+      "blockHeight": 5516930
+    },
+    "mintProtectedWallet": {
+      "txHash": "d0116b31d3fdc565ab69e7cbb6e83fad1eaeb0b9a4cdce4051e5fe8417fa93b0",
+      "url": "https://preprod.cardanoscan.io/transaction/d0116b31d3fdc565ab69e7cbb6e83fad1eaeb0b9a4cdce4051e5fe8417fa93b0",
+      "sizeBytes": 16067,
+      "feeLovelace": "1292888",
+      "blockHeight": 5516932
+    },
+    "moveToProtected": {
+      "txHash": "f593143a196a35d4d6b75532f111e72ad197806dd6ff8786900a4d439130833c",
+      "url": "https://preprod.cardanoscan.io/transaction/f593143a196a35d4d6b75532f111e72ad197806dd6ff8786900a4d439130833c",
+      "sizeBytes": 265,
+      "feeLovelace": "167085",
+      "blockHeight": 5516934
+    },
+    "sendFromProtected": {
+      "txHash": "cf271255457dbcd645fa292f57e4653be2419fc7b4aa8b5150446ecb70dc7095",
+      "url": "https://preprod.cardanoscan.io/transaction/cf271255457dbcd645fa292f57e4653be2419fc7b4aa8b5150446ecb70dc7095",
+      "sizeBytes": 16070,
+      "feeLovelace": "1257683",
+      "blockHeight": 5516935
+    },
+    "moveToEveryday": {
+      "txHash": "63186a8d1ad545923f943dae0c6796fd152d17184cddd590ffee7b152c523ffe",
+      "url": "https://preprod.cardanoscan.io/transaction/63186a8d1ad545923f943dae0c6796fd152d17184cddd590ffee7b152c523ffe",
+      "sizeBytes": 16070,
+      "feeLovelace": "1257683",
+      "blockHeight": 5516941
+    }
+  },
+  "swapOrder": {
+    "scriptAddress": "addr_test1wzmt28gwhwcmu6vf72e46g4xwun8svgzechq4k32zjxqcxcufypqm",
+    "scriptHash": "b6b51d0ebbb1be6989f2b35d22a67726783102ce2e0ada2a148c0c1b",
+    "solverAddress": "addr_test1qq5xg8azpu66ckmn5e3em0yzjj2ups3jf5tdjsgrwchycqazuxq4rnk86809xw72mvpxv9gxzpj5z26luurmtfmma9us8dxztp",
+    "demoToken": {
+      "name": "CETUSD",
+      "nameHex": "434554555344",
+      "policyId": "8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf",
+      "unit": "8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf434554555344",
+      "fixedDemoRate": "1 ADA = 2 CETUSD"
+    },
+    "transactions": {
+      "mintDemoToken": {
+        "txHash": "56e6fbbbd56a169b0ef31e96b893fe26c6f29612f0ef85a228565dd485120e9e",
+        "url": "https://preprod.cardanoscan.io/transaction/56e6fbbbd56a169b0ef31e96b893fe26c6f29612f0ef85a228565dd485120e9e",
+        "sizeBytes": 416,
+        "feeLovelace": "173729",
+        "blockHeight": 5517020
+      },
+      "createOrderProtected": {
+        "txHash": "f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f",
+        "url": "https://preprod.cardanoscan.io/transaction/f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f",
+        "sizeBytes": 16236,
+        "feeLovelace": "1282295",
+        "blockHeight": 5517023
+      },
+      "fillOrderBySolver": {
+        "txHash": "66558379f20076f799b5d9797996f509e73b5be542ce0d27337f4f2fffa886ee",
+        "url": "https://preprod.cardanoscan.io/transaction/66558379f20076f799b5d9797996f509e73b5be542ce0d27337f4f2fffa886ee",
+        "sizeBytes": 1482,
+        "feeLovelace": "227416",
+        "blockHeight": 5517025
+      },
+      "createOrderEveryday": {
+        "txHash": "c4b153220a48335e2bc7df11d6aa14b1063f6dc70cd0f1a18a044084cf7d7629",
+        "url": "https://preprod.cardanoscan.io/transaction/c4b153220a48335e2bc7df11d6aa14b1063f6dc70cd0f1a18a044084cf7d7629",
+        "sizeBytes": 441,
+        "feeLovelace": "174961",
+        "blockHeight": 5517028
+      },
+      "cancelOrderEveryday": {
+        "txHash": "d83eb9aa0d7b1ef2c20ef35b6edc8d6c5704ef0631c9aa5d066af626758daa2e",
+        "url": "https://preprod.cardanoscan.io/transaction/d83eb9aa0d7b1ef2c20ef35b6edc8d6c5704ef0631c9aa5d066af626758daa2e",
+        "sizeBytes": 1407,
+        "feeLovelace": "219663",
+        "blockHeight": 5517031
+      }
+    }
+  },
+  "linearVesting": {
+    "scriptAddress": "addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq",
+    "scriptHash": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    "transactions": {
+      "createStreamProtected": {
+        "txHash": "392d506ffcf5519d54d786335b5edc71f45e65379442bb59c7cb29eb7da1d3fa",
+        "url": "https://preprod.cardanoscan.io/transaction/392d506ffcf5519d54d786335b5edc71f45e65379442bb59c7cb29eb7da1d3fa",
+        "sizeBytes": 16308,
+        "feeLovelace": "1302771",
+        "blockHeight": 5517530
+      },
+      "claimStreamProtectedPq": {
+        "txHash": "495aebae617a49f2add0a2c58e7d0ab768895cd3f7167709bff77277f9b9fe1d",
+        "url": "https://preprod.cardanoscan.io/transaction/495aebae617a49f2add0a2c58e7d0ab768895cd3f7167709bff77277f9b9fe1d",
+        "sizeBytes": 13516,
+        "feeLovelace": "1180644",
+        "blockHeight": 5517531
+      },
+      "createStreamEveryday": {
+        "txHash": "5f2fd3fa7aee125c2ae9b56a96d8c70533cdc2eb5efe350670d167d9a3842538",
+        "url": "https://preprod.cardanoscan.io/transaction/5f2fd3fa7aee125c2ae9b56a96d8c70533cdc2eb5efe350670d167d9a3842538",
+        "sizeBytes": 386,
+        "feeLovelace": "172409",
+        "blockHeight": 5517532
+      },
+      "reclaimStreamEveryday": {
+        "txHash": "42df47447fb66ba26362950d8ad12295a5237b894176f9a9e2dad59f20cfcf74",
+        "url": "https://preprod.cardanoscan.io/transaction/42df47447fb66ba26362950d8ad12295a5237b894176f9a9e2dad59f20cfcf74",
+        "sizeBytes": 2325,
+        "feeLovelace": "262239",
+        "blockHeight": 5517533
+      }
+    }
+  },
+  "paymentRequest": {
+    "ref": "f377c493dfa1ab4015ce3a0be31dec10",
+    "cip20Label": 674,
+    "verifiedStatus": "paid",
+    "transaction": {
+      "txHash": "a8281e36fb55343ddd963cf16807011a3217fd0f941b7d3d5d1d79409a3ed7ac",
+      "url": "https://preprod.cardanoscan.io/transaction/a8281e36fb55343ddd963cf16807011a3217fd0f941b7d3d5d1d79409a3ed7ac",
+      "sizeBytes": 393,
+      "feeLovelace": "172717",
+      "blockHeight": 5517606
+    }
+  },
+  "everydayStaking": {
+    "rewardAddress": "stake_test1uqwswu2zm7xr4878nk05e4kj4f8sp7un2p0wk40r4zkuvmqxphv78",
+    "poolId": "pool1wn6a6f23ctq06udwhw27ravdpd6zcr7jlut3yez0wzdackz3222",
+    "poolTicker": "ANGEL",
+    "transaction": {
+      "txHash": "95ed4a55aad5af2685551125acd0a392637eda37782634f22cac6be261f64918",
+      "url": "https://preprod.cardanoscan.io/transaction/95ed4a55aad5af2685551125acd0a392637eda37782634f22cac6be261f64918",
+      "sizeBytes": 437,
+      "feeLovelace": "174653",
+      "depositLovelace": "2000000",
+      "blockHeight": 5517591
+    }
+  }
+}
