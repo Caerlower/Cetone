@@ -49,3 +49,4 @@ pitch/
 .private/
 .tmp-frames/
 PRODUCT.md
+*.tsbuildinfo
