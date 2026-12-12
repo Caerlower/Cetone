@@ -1,11 +1,13 @@
-// Library entry point. Re-exports the framework-agnostic core so the package
-// can be imported from a backend or a frontend:
-//
-//   import { GiftCardContract, ProtocolSettings } from "cetone-off-chain";
-//
-// Node-only helpers (reading the blueprint from disk, building a wallet from
-// environment variables, persisting the Settings deployment) live behind the
-// "cetone-off-chain/node" subpath so they never reach a browser
-// bundle.
-export * from "./contract.js";
-export * from "./settings.js";
+// Browser-safe library entry point for Cetone.
+export * from "./types.js";
+export * from "./pq/pdata.js";
+export * from "./pq/context.js";
+export * from "./pq/slh_dsa.js";
+export * from "./cetone.js";
+export * from "./auth/kdf.js";
+export * from "./auth/webauthn.js";
+export * from "./commands/parser.js";
+export * from "./commands/llm.js";
+export * from "./commands/handle.js";
+export * from "./payment_request.js";
+export * from "./staking.js";

@@ -1,7 +1,7 @@
 {
   "name": "cetone-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for cetone — importable as a library",
+  "description": "Off-chain Cetone SDK — PQ wallet, swaps, vesting, auth, and ContractsLibrary MeshJS builders",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,11 +31,14 @@
     "prestart": "npm run bundle-blueprint",
     "start": "tsx src/cli.ts",
     "pretest": "npm run bundle-blueprint",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests --no-file-parallelism"
   },
   "dependencies": {
     "@contracts-library/meshjs": "0.2.0",
     "@meshsdk/core": "2.0.1",
+    "@noble/hashes": "^2.5.0",
+    "@noble/post-quantum": "^0.8.0",
+    "@scure/bip39": "^2.5.0",
     "dotenv": "^16.4.0"
   },
   "devDependencies": {
