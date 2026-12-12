@@ -1,0 +1,11 @@
+NOTICE — Third-Party Software
+
+The files in this directory (`slh_dsa_wallet_v3.flat.hex`, `pdata.py`,
+`context.py`, `cases_v3.json`, and `LICENSE`) are copied unchanged from:
+
+  Repository: https://github.com/cardanobikes/cardano-slh-dsa-wallet
+  Commit:     877da2c
+  License:    Apache License, Version 2.0 (see ./LICENSE)
+
+`slh_dsa_wallet_v3.flat.hex` is used completely unmodified as Cetone's
+post-quantum SLH-DSA-SHA2-128s withdraw-0 script credential.
