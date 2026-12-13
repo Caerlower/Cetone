@@ -620,6 +620,37 @@
         border-bottom-color: var(--ink);
       }
 
+      .origin-pick {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin: 4px 0 0;
+      }
+
+      .origin-pick-btn {
+        appearance: none;
+        border: 1px solid var(--line, #e5e7eb);
+        background: #fff;
+        border-radius: 10px;
+        padding: 10px 8px;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--muted, #6b7280);
+        cursor: pointer;
+      }
+
+      .origin-pick-btn.is-on {
+        border-color: var(--ink, #0a0a0a);
+        color: var(--ink, #0a0a0a);
+        background: #f4f4f5;
+      }
+
+      .origin-pick-url {
+        margin: 8px 0 0;
+        word-break: break-all;
+      }
+
       /* Asset list */
       .asset-list {
         display: flex;

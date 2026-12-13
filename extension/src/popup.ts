@@ -28,6 +28,9 @@ declare const __CETONE_BF_KEY__: string;
 const POPUP_BAKED_BF =
   typeof __CETONE_BF_KEY__ === "string" ? __CETONE_BF_KEY__.trim() : "";
 
+const LOCAL_WEB_ORIGIN = "http://localhost:4200";
+const PUBLIC_WEB_ORIGIN = "https://cetone-wallet.vercel.app";
+
 type TabId =
   | "home"
   | "everyday"
@@ -428,10 +431,62 @@ async function unlockFromPrf(
   }
 }
 
+function websiteOriginChoice(origin: string): "hosted" | "local" {
+  const o = origin.replace(/\/$/, "");
+  if (o.includes("localhost") || o.includes("127.0.0.1")) return "local";
+  return "hosted";
+}
+
+function websiteOriginPickerHtml(current: string): string {
+  const choice = websiteOriginChoice(current);
+  return `
+    <div class="origin-pick" role="group" aria-label="Cetone website">
+      <button type="button" class="origin-pick-btn ${choice === "hosted" ? "is-on" : ""}" data-web-origin="${PUBLIC_WEB_ORIGIN}">
+        Hosted
+      </button>
+      <button type="button" class="origin-pick-btn ${choice === "local" ? "is-on" : ""}" data-web-origin="${LOCAL_WEB_ORIGIN}">
+        Localhost
+      </button>
+    </div>
+    <p class="form-status origin-pick-url"><code>${current.replace(/\/$/, "")}</code></p>
+  `;
+}
+
+async function setWebsiteOrigin(origin: string): Promise<boolean> {
+  const res = await sendMsg<{ ok: boolean; error?: string }>({
+    type: "POPUP_SET_WEB_ORIGIN",
+    origin,
+  });
+  if (!res.ok) {
+    errorText = res.error ?? "Cannot use that website.";
+    return false;
+  }
+  return true;
+}
+
+function bindWebsiteOriginPicker(scope: ParentNode): void {
+  scope.querySelectorAll("[data-web-origin]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const origin = (el as HTMLElement).dataset.webOrigin;
+      if (!origin) return;
+      errorText = null;
+      const ok = await setWebsiteOrigin(origin);
+      if (ok) await render();
+      else await render();
+    });
+  });
+}
+
 async function unlockViaWebsite(webOrigin: string): Promise<void> {
   errorText = null;
+  const origin = webOrigin.replace(/\/$/, "");
+  const saved = await setWebsiteOrigin(origin);
+  if (!saved) {
+    await render();
+    return;
+  }
   waitingWebAuth = true;
-  const base = webOrigin.replace(/\/$/, "");
+  const base = origin;
   await chrome.tabs.create({
     url: `${base}/?cetone_ext_auth=1#wallet`,
     active: true,
@@ -1048,8 +1103,6 @@ function renderSettings(state: PopupState): string {
       }</p>
       <label for="bf-key">Project ID${state.blockfrostBaked ? " (override)" : ""}</label>
       <input id="bf-key" type="password" value="${state.blockfrostKey}" placeholder="preprod..." autocomplete="off" />
-      <label for="web-origin">Cetone website</label>
-      <input id="web-origin" type="text" value="${state.webOrigin}" placeholder="http://localhost:4200" />
       <div class="row">
         <button type="button" class="btn btn-primary" id="btn-save">Save</button>
       </div>
@@ -1059,9 +1112,10 @@ function renderSettings(state: PopupState): string {
     <div class="card">
       <h2>Website wallet</h2>
       <p>
-        Link the same passkey account as the Cetone site. Keep the site on
-        <code>${state.webOrigin}</code> (localhost or 127.0.0.1).
+        Link the same passkey as the Cetone site. Use the hosted wallet or a local
+        <code>just frontend</code> tab. Passkeys are bound to that origin.
       </p>
+      ${websiteOriginPickerHtml(state.webOrigin)}
       <div class="stack">
         <button type="button" class="btn btn-primary" id="btn-sync-website">
           Sign in via website
@@ -1443,16 +1497,12 @@ function bindUnlocked(page: HTMLElement, state: PopupState) {
     }
   });
 
+  bindWebsiteOriginPicker(page);
+
   page.querySelector("#btn-save")?.addEventListener("click", async () => {
     const key = (page.querySelector("#bf-key") as HTMLInputElement).value;
-    const origin = (page.querySelector("#web-origin") as HTMLInputElement)
-      .value;
     await sendMsg({ type: "POPUP_SET_BF_KEY", key });
-    const webRes = await sendMsg<{ ok: boolean; error?: string }>({
-      type: "POPUP_SET_WEB_ORIGIN",
-      origin,
-    });
-    errorText = webRes.ok ? null : (webRes.error ?? "Invalid website origin");
+    errorText = null;
     liveBalance = null;
     swapTokensLoaded = false;
     render();
@@ -1657,10 +1707,20 @@ async function render() {
         stack.appendChild(signBtn);
       }
 
+      const originBox = document.createElement("div");
+      originBox.innerHTML = `
+        <p class="unlock-lead" style="margin:8px 0 6px;font-size:13px">Website passkey</p>
+        ${websiteOriginPickerHtml(state.webOrigin || PUBLIC_WEB_ORIGIN)}
+      `;
+      stack.appendChild(originBox);
+      bindWebsiteOriginPicker(originBox);
+
       const webBtn = document.createElement("button");
       webBtn.className = prfReason ? "btn btn-primary" : "btn";
       webBtn.textContent = "Use website passkey";
-      webBtn.addEventListener("click", () => unlockViaWebsite(state.webOrigin));
+      webBtn.addEventListener("click", () =>
+        unlockViaWebsite(state.webOrigin || PUBLIC_WEB_ORIGIN),
+      );
       stack.appendChild(webBtn);
 
       const recBtn = document.createElement("button");
@@ -1713,11 +1773,21 @@ async function render() {
       stack.appendChild(passkeyBtn);
     }
 
+    const originBox = document.createElement("div");
+    originBox.innerHTML = `
+      <p class="unlock-lead" style="margin:8px 0 6px;font-size:13px">Website passkey</p>
+      ${websiteOriginPickerHtml(state.webOrigin || PUBLIC_WEB_ORIGIN)}
+    `;
+    stack.appendChild(originBox);
+    bindWebsiteOriginPicker(originBox);
+
     const webBtn = document.createElement("button");
     webBtn.className =
       passkeyPrimary && !prfReason ? "btn" : "btn btn-primary";
     webBtn.textContent = "Use website passkey";
-    webBtn.addEventListener("click", () => unlockViaWebsite(state.webOrigin));
+    webBtn.addEventListener("click", () =>
+      unlockViaWebsite(state.webOrigin || PUBLIC_WEB_ORIGIN),
+    );
     stack.appendChild(webBtn);
 
     if (state.hasPasswordVault) {

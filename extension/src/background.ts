@@ -61,7 +61,10 @@ const SESSION_WORDS = "cetone_session_words_v1";
 const SESSION_ADDR = "cetone_session_addr_v1";
 const SESSION_PQ = "cetone_session_pq_v1";
 const SESSION_SEED = "cetone_session_seed_v1";
-const DEFAULT_WEB_ORIGIN = "http://localhost:4200";
+const LOCAL_WEB_ORIGIN = "http://localhost:4200";
+const PUBLIC_WEB_ORIGIN = "https://cetone-wallet.vercel.app";
+/** New installs default to the hosted wallet. Localhost is a Settings choice. */
+const DEFAULT_WEB_ORIGIN = PUBLIC_WEB_ORIGIN;
 const BAKED_BF_KEY =
   typeof __CETONE_BF_KEY__ === "string" ? __CETONE_BF_KEY__.trim() : "";
 
@@ -80,7 +83,7 @@ function isTrustedWebOrigin(origin: string): boolean {
     const u = new URL(origin);
     if (u.protocol !== "http:" && u.protocol !== "https:") return false;
     if (u.hostname === "localhost" || u.hostname === "127.0.0.1") return true;
-    // Production Cetone hosts can be added here later.
+    if (u.hostname === new URL(PUBLIC_WEB_ORIGIN).hostname) return true;
     return false;
   } catch {
     return false;
@@ -765,10 +768,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const balanceAda: string | null = null;
 
       let webOrigin = webOriginStored ?? DEFAULT_WEB_ORIGIN;
-      // Migrate earlier default (5173) to the Cetone preview port (4200).
       if (webOrigin === "http://localhost:5173") {
-        webOrigin = DEFAULT_WEB_ORIGIN;
-        void setStorage({ [STORAGE_WEB_ORIGIN]: DEFAULT_WEB_ORIGIN });
+        webOrigin = LOCAL_WEB_ORIGIN;
+        void setStorage({ [STORAGE_WEB_ORIGIN]: LOCAL_WEB_ORIGIN });
       }
 
       sendResponse({
@@ -938,7 +940,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "POPUP_SET_WEB_ORIGIN") {
     const origin = String(msg.origin ?? "").trim().replace(/\/$/, "");
     if (!isTrustedWebOrigin(origin)) {
-      sendResponse({ ok: false, error: "Only localhost web origins are allowed." });
+      sendResponse({
+        ok: false,
+        error: `Website origin must be localhost or ${PUBLIC_WEB_ORIGIN}.`,
+      });
       return false;
     }
     setStorage({ [STORAGE_WEB_ORIGIN]: origin }).then(() =>

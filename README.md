@@ -5,12 +5,15 @@
 [![ContractsLibrary](https://img.shields.io/badge/ContractsLibrary-v0.2.0-0a0a0a.svg)](https://github.com/input-output-hk/contracts-library)
 [![Aiken](https://img.shields.io/badge/Aiken-v1.1.24-purple.svg)](https://aiken-lang.org/)
 
-**Post-quantum smart wallet for Cardano** — Everyday (Ed25519) for spending & dApps, Protected (FIPS 205 SLH-DSA-SHA2-128s) for long-term holdings. Zero backend. Secrets stay in memory.
+**Post-quantum smart wallet for Cardano** — Spending (Ed25519) for fees & dApps, Protected (FIPS 205 SLH-DSA-SHA2-128s) for long-term holdings. Zero backend. Secrets stay in memory.
+
+**Live Preprod wallet:** [https://cetone-wallet.vercel.app](https://cetone-wallet.vercel.app)
 
 ---
 
 ## Table of contents
 
+- [Try the live wallet](#try-the-live-wallet)
 - [Why Cetone](#why-cetone)
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
@@ -21,6 +24,18 @@
 - [Third-party attribution](#third-party-attribution)
 - [Known limits](#known-limits)
 - [Contributing & license](#contributing--license)
+
+---
+
+## Try the live wallet
+
+1. Open **[cetone-wallet.vercel.app](https://cetone-wallet.vercel.app)** in Chrome or Chromium.
+2. Choose **Open the wallet**, create or unlock with a **passkey** (or `CTN1-…` recovery code).
+3. Use **Spending** for dApps and fees, **Protected** for the quantum-safe vault.
+
+**Preprod only** — do not use mainnet funds. The hosted build needs a Blockfrost Preprod project ID set in [Vercel environment variables](https://vercel.com/docs/projects/environment-variables) (`VITE_BLOCKFROST_PROJECT_ID`) at deploy time; restrict that key to your deployment domain in the [Blockfrost dashboard](https://blockfrost.io/).
+
+For **local development**, use `just frontend` on `http://localhost:4200` with `.env.local` (see [Quick start](#quick-start)).
 
 ---
 
@@ -81,6 +96,7 @@ cetone/
 ├── docs/              # Architecture
 ├── third_party/       # Attributed upstream (SLH-DSA)
 ├── Justfile           # just build | test | frontend
+├── vercel.json        # Hosted web wallet build (Vercel)
 ├── .env.example       # Externally provided Blockfrost Preprod key
 └── preprod-deployment.json
 ```
@@ -111,6 +127,18 @@ just frontend           # Web wallet against Preprod
 
 `just frontend` also syncs `BLOCKFROST_PROJECT_ID` from `off-chain/.env` into `.env.local` when present. Optional `VITE_LLM_API_KEY` enables freer Chat phrasing; without it, built-in command grammar still works.
 
+### Tests (judges)
+
+`just test` builds the blueprint, then runs:
+
+| Suite | Command | What it covers |
+| --- | --- | --- |
+| Aiken unit tests | `aiken check` via `just test-on-chain` | **41** tests on Cetone validators: `pq_smart_wallet` (27), `swap_order` (11), `pq_vesting` (3). Lives next to the validators in `on-chain/validators/*.ak`. |
+| Off-chain unit tests | `just test-off-chain` | HKDF/passkey, SLH-DSA vectors, payment requests, command parser, PQ helpers. |
+| Yaci DevKit e2e | `just test-integration` | Ephemeral local chain (PV 11): Protected wallet + 5-attack suite, swap fill/cancel + attacks, linear vesting claims, SLH-DSA withdraw-0. |
+
+Install [Aiken](https://aiken-lang.org/) `v1.1.24` and [`yaci-devkit`](https://devkit.yaci.xyz/) (`npm install -g @bloxbean/yaci-devkit`) so the e2e suite actually runs (do not rely on the skip path). `just build` and `just test` must both exit 0.
+
 Other tasks:
 
 ```bash
@@ -123,11 +151,23 @@ just solver             # Optional: run the market solver alone
 
 ## Chrome CIP-30 extension
 
+The extension is **not** in the Chrome Web Store yet. Others install it from this repo as an **unpacked** developer extension (Chrome → **Extensions** → enable **Developer mode** → **Load unpacked** → select `extension/dist` after a build).
+
 ```bash
-just build-extension
+just build-extension    # writes extension/dist (Blockfrost key baked from ../.env.local when present)
 ```
 
-Load unpacked from `extension/dist` in `chrome://extensions`. Unlock with passkey, website passkey bridge (`http://localhost:4200`), or `CTN1-…` recovery. Exposes Everyday via `window.cardano.cetone` with per-connect / per-sign approval.
+### For visitors using the hosted wallet
+
+1. Build and load the extension as above, then open the extension **Settings** tab.
+2. Set **Website URL** to **`https://cetone-wallet.vercel.app`** (must match the tab you use to unlock).
+3. On the website, unlock the wallet, then **Settings → Link extension** (or open the wallet once; it auto-links when the extension is installed).
+
+The extension exposes **Spending** only via `window.cardano.cetone` (CIP-30): each dApp connect and transaction needs approval in the popup. Unlock options: passkey in the extension, **Use website passkey** (opens the hosted site), or `CTN1-…` recovery.
+
+### For local development
+
+Keep **Website URL** as `http://localhost:4200` and run `just frontend`.
 
 ---
 

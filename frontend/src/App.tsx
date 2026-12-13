@@ -445,6 +445,48 @@ type ActiveSession = {
   rpId: string;
 };
 
+/** Public device metadata only — never mnemonics, PRF output, or PQ secrets. */
+const DEVICE_PROFILE_KEY = "cetone_device_v1";
+
+type DeviceProfile = {
+  v: 1;
+  mode: AuthMode;
+  everydayAddress: string;
+  credentialId?: string;
+  rpId: string;
+  pqPublicKeyHex?: string;
+  seedUtxo?: SeedUtxo;
+};
+
+function loadDeviceProfile(): DeviceProfile | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(DEVICE_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DeviceProfile;
+    if (
+      parsed?.v !== 1 ||
+      typeof parsed.everydayAddress !== "string" ||
+      typeof parsed.rpId !== "string"
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveDeviceProfile(profile: DeviceProfile): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(DEVICE_PROFILE_KEY, JSON.stringify(profile));
+}
+
+function clearDeviceProfile(): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.removeItem(DEVICE_PROFILE_KEY);
+}
+
 type ActivityKind =
   | "swap"
   | "cancel"
@@ -628,8 +670,12 @@ export function App() {
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const toastTimers = useRef<Record<string, number>>({});
 
-  // Strictly in-memory wallet session — NO secrets ever persisted to disk
+  // Live signing keys stay in memory. Public account metadata is kept on this
+  // origin so closing the tab does not look like the passkey was deleted.
   const [session, setSession] = useState<ActiveSession | null>(null);
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile | null>(
+    () => loadDeviceProfile(),
+  );
   const [backupFromWallet, setBackupFromWallet] = useState(false);
 
   // Backup & Restore form state
@@ -1496,6 +1542,21 @@ export function App() {
     };
   }, [screen, protocolHandle, refreshBalances]);
 
+  useEffect(() => {
+    if (!session) return;
+    const next: DeviceProfile = {
+      v: 1,
+      mode: session.mode,
+      everydayAddress: session.everydayAddress,
+      credentialId: session.credentialId,
+      rpId: session.rpId,
+      pqPublicKeyHex: session.accounts.pqKeyPair.publicKeyHex,
+      seedUtxo,
+    };
+    saveDeviceProfile(next);
+    setDeviceProfile(next);
+  }, [session, seedUtxo]);
+
   async function openSessionFromSecret(
     masterSecret: Uint8Array,
     mode: AuthMode,
@@ -1547,7 +1608,11 @@ export function App() {
       return;
     }
 
-    setSeedUtxo(undefined);
+    const remembered =
+      deviceProfile?.everydayAddress === everydayAddress
+        ? deviceProfile
+        : null;
+    setSeedUtxo(remembered?.seedUtxo);
     setPqRegistered(false);
     setEverydayLovelace(null);
     setProtectedBalance(null);
@@ -1596,7 +1661,21 @@ export function App() {
     setPrfRuntimeUnavailable(null);
     setBusy("Waiting for passkey authentication...");
     try {
-      const result = await unlockPasskeyWithPrf({ rpId: currentRpId() });
+      const rpId = currentRpId();
+      const storedId =
+        deviceProfile?.rpId === rpId
+          ? deviceProfile.credentialId
+          : undefined;
+      let result: Awaited<ReturnType<typeof unlockPasskeyWithPrf>>;
+      try {
+        result = await unlockPasskeyWithPrf({
+          rpId,
+          credentialId: storedId,
+        });
+      } catch (first) {
+        if (!storedId) throw first;
+        result = await unlockPasskeyWithPrf({ rpId });
+      }
       await openSessionFromSecret(
         result.prfOutput,
         "passkey-prf",
@@ -1661,7 +1740,11 @@ export function App() {
         return;
       }
 
-      setSeedUtxo(undefined);
+      setSeedUtxo(
+        deviceProfile?.everydayAddress === everydayAddress
+          ? deviceProfile.seedUtxo
+          : undefined,
+      );
       setPqRegistered(false);
       setEverydayLovelace(null);
       setProtectedBalance(null);
@@ -1702,6 +1785,12 @@ export function App() {
     setBackupConfirmed(false);
     setError(null);
     setScreen("welcome");
+  }
+
+  function handleForgetDevice() {
+    handleLockAndWipe();
+    clearDeviceProfile();
+    setDeviceProfile(null);
   }
 
   async function copyText(key: string, text: string) {
@@ -3195,18 +3284,32 @@ export function App() {
             <span />
             <span />
           </div>
-          <h2>{extensionAuth ? "Unlock extension" : "Open Cetone"}</h2>
+          <h2>
+            {extensionAuth
+              ? "Unlock extension"
+              : deviceProfile
+                ? "Welcome back"
+                : "Open Cetone"}
+          </h2>
           <p className="wa-unlock-lead">
             {extensionAuth
-              ? "Sign in with the same passkey you use on Cetone. This tab unlocks the Chrome Everyday extension."
-              : "Spending for day-to-day. Protected for holdings. Secrets stay in memory."}
+              ? "Sign in with the same passkey you use on Cetone. This tab unlocks the Chrome Spending extension."
+              : deviceProfile
+                ? "Sign in with your passkey to unlock this Spending account. Signing keys stay on this device."
+                : "Spending for day-to-day. Protected for holdings. Signing keys stay on this device."}
           </p>
+          {deviceProfile && !extensionAuth ? (
+            <p className="wa-unlock-meta" style={{ marginTop: 0 }}>
+              <code>{deviceProfile.everydayAddress}</code>
+            </p>
+          ) : null}
 
           {extensionAuth ? (
             <div className="banner banner-warn" role="status">
               <strong>Cetone Everyday extension</strong>
               Complete passkey sign-in here so the extension receives your Spending
-              account. Keep this tab on localhost while the extension is installed.
+              account. Keep this tab on the same site you chose in the extension
+              (hosted wallet or localhost).
             </div>
           ) : null}
 
@@ -3228,7 +3331,16 @@ export function App() {
           <div className="wa-unlock-stack">
             {!prfUnsupportedReason && (
               <>
-                {!extensionAuth ? (
+                {deviceProfile?.credentialId || extensionAuth ? (
+                  <button
+                    className="btn btn-primary"
+                    onClick={handleUnlockPasskey}
+                    disabled={busy !== null}
+                  >
+                    {busy ?? "Sign in with passkey"}
+                  </button>
+                ) : null}
+                {!extensionAuth && !deviceProfile?.credentialId ? (
                   <button
                     className="btn btn-primary"
                     onClick={handleCreatePasskey}
@@ -3237,16 +3349,24 @@ export function App() {
                     {busy ?? "Create with passkey"}
                   </button>
                 ) : null}
-                <button
-                  className={`btn${extensionAuth ? " btn-primary" : ""}`}
-                  onClick={handleUnlockPasskey}
-                  disabled={busy !== null}
-                >
-                  {busy ??
-                    (extensionAuth
-                      ? "Sign in with passkey"
-                      : "Sign in with passkey")}
-                </button>
+                {!extensionAuth && deviceProfile?.credentialId ? (
+                  <button
+                    className="btn"
+                    onClick={handleCreatePasskey}
+                    disabled={busy !== null}
+                  >
+                    {busy ?? "Create a new passkey"}
+                  </button>
+                ) : null}
+                {!deviceProfile?.credentialId && !extensionAuth ? (
+                  <button
+                    className="btn"
+                    onClick={handleUnlockPasskey}
+                    disabled={busy !== null}
+                  >
+                    {busy ?? "Sign in with passkey"}
+                  </button>
+                ) : null}
               </>
             )}
             <button
@@ -3270,6 +3390,15 @@ export function App() {
                   : "Use recovery-code only"}
               </button>
             ) : null}
+            {deviceProfile && !extensionAuth ? (
+              <button
+                className="btn"
+                onClick={handleForgetDevice}
+                disabled={busy !== null}
+              >
+                Forget this device
+              </button>
+            ) : null}
           </div>
           ) : null}
 
@@ -3288,8 +3417,10 @@ export function App() {
           </p>
 
           <div className="banner banner-warn">
-            <strong>Closing this tab wipes keys</strong>
-            Spending&apos;s 24 words alone cannot recover Protected.
+            <strong>Save this recovery code</strong>
+            Closing the tab locks the wallet. The same passkey on this site
+            unlocks it again. Spending&apos;s 24 words alone cannot recover
+            Protected.
           </div>
 
           <span className="field-label">Dual-Account Recovery Code</span>
@@ -5502,7 +5633,7 @@ export function App() {
                       className="btn btn-danger"
                       onClick={handleLockAndWipe}
                     >
-                      Lock &amp; wipe
+                      Lock wallet
                     </button>
                   </div>
                   {revealEverydayPhrase ? (
