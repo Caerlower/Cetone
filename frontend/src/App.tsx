@@ -5583,8 +5583,9 @@ export function App() {
                 <section className="card">
                   <h3>Chrome extension</h3>
                   <p className="small-note" style={{ marginTop: 0 }}>
-                    Same passkey Spending account as this site. Install the Cetone
-                    extension, keep this page on localhost, then link.
+                    Same passkey Spending account as this site. In the extension
+                    Settings, set the website to Hosted (this Vercel URL) or
+                    Localhost, then tap Link extension while you are signed in here.
                   </p>
                   <div className="actions">
                     <button

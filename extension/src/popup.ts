@@ -30,6 +30,7 @@ const POPUP_BAKED_BF =
 
 const LOCAL_WEB_ORIGIN = "http://localhost:4200";
 const PUBLIC_WEB_ORIGIN = "https://cetone-wallet.vercel.app";
+const STORAGE_WEB_ORIGIN = "cetone_web_origin_v1";
 
 type TabId =
   | "home"
@@ -441,10 +442,10 @@ function websiteOriginPickerHtml(current: string): string {
   const choice = websiteOriginChoice(current);
   return `
     <div class="origin-pick" role="group" aria-label="Cetone website">
-      <button type="button" class="origin-pick-btn ${choice === "hosted" ? "is-on" : ""}" data-web-origin="${PUBLIC_WEB_ORIGIN}">
+      <button type="button" class="origin-pick-btn ${choice === "hosted" ? "is-on" : ""}" id="btn-origin-hosted">
         Hosted
       </button>
-      <button type="button" class="origin-pick-btn ${choice === "local" ? "is-on" : ""}" data-web-origin="${LOCAL_WEB_ORIGIN}">
+      <button type="button" class="origin-pick-btn ${choice === "local" ? "is-on" : ""}" id="btn-origin-local">
         Localhost
       </button>
     </div>
@@ -453,9 +454,15 @@ function websiteOriginPickerHtml(current: string): string {
 }
 
 async function setWebsiteOrigin(origin: string): Promise<boolean> {
+  const clean = origin.trim().replace(/\/$/, "");
+  try {
+    await chrome.storage.local.set({ [STORAGE_WEB_ORIGIN]: clean });
+  } catch {
+    /* worker write is the fallback */
+  }
   const res = await sendMsg<{ ok: boolean; error?: string }>({
     type: "POPUP_SET_WEB_ORIGIN",
-    origin,
+    origin: clean,
   });
   if (!res.ok) {
     errorText = res.error ?? "Cannot use that website.";
@@ -465,15 +472,23 @@ async function setWebsiteOrigin(origin: string): Promise<boolean> {
 }
 
 function bindWebsiteOriginPicker(scope: ParentNode): void {
-  scope.querySelectorAll("[data-web-origin]").forEach((el) => {
-    el.addEventListener("click", async () => {
-      const origin = (el as HTMLElement).dataset.webOrigin;
-      if (!origin) return;
-      errorText = null;
-      const ok = await setWebsiteOrigin(origin);
-      if (ok) await render();
-      else await render();
-    });
+  const hosted = scope.querySelector("#btn-origin-hosted");
+  const local = scope.querySelector("#btn-origin-local");
+  hosted?.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    errorText = null;
+    const ok = await setWebsiteOrigin(PUBLIC_WEB_ORIGIN);
+    if (!ok) errorText = errorText ?? "Could not switch to the hosted site.";
+    await render();
+  });
+  local?.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    errorText = null;
+    const ok = await setWebsiteOrigin(LOCAL_WEB_ORIGIN);
+    if (!ok) errorText = errorText ?? "Could not switch to localhost.";
+    await render();
   });
 }
 

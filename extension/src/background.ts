@@ -938,16 +938,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg?.type === "POPUP_SET_WEB_ORIGIN") {
-    const origin = String(msg.origin ?? "").trim().replace(/\/$/, "");
-    if (!isTrustedWebOrigin(origin)) {
+    (async () => {
+      const origin = String(msg.origin ?? "").trim().replace(/\/$/, "");
+      if (!isTrustedWebOrigin(origin)) {
+        throw new Error(
+          `Website origin must be localhost or ${PUBLIC_WEB_ORIGIN}.`,
+        );
+      }
+      await setStorage({ [STORAGE_WEB_ORIGIN]: origin });
+      sendResponse({ ok: true, origin });
+    })().catch((err) =>
       sendResponse({
         ok: false,
-        error: `Website origin must be localhost or ${PUBLIC_WEB_ORIGIN}.`,
-      });
-      return false;
-    }
-    setStorage({ [STORAGE_WEB_ORIGIN]: origin }).then(() =>
-      sendResponse({ ok: true }),
+        error: err instanceof Error ? err.message : String(err),
+      }),
     );
     return true;
   }
