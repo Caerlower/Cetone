@@ -2,7 +2,7 @@
 
 ## Mode
 
-**Persuade** on marketing. **Operate** in the wallet as a full-viewport sidebar app.
+**Persuade** on marketing. **Transact** in the wallet as a full-viewport sidebar app.
 
 ## World
 

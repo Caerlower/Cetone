@@ -17,7 +17,7 @@ Thanks for your interest in contributing. Cetone is a Cardano protocol project s
 ```bash
 just build
 just test
-just frontend   # after setting VITE_BLOCKFROST_PROJECT_ID
+just frontend   # loads VITE_* from .env.local (synced from off-chain/.env when needed)
 ```
 
 ## Repository layout
@@ -26,8 +26,8 @@ just frontend   # after setting VITE_BLOCKFROST_PROJECT_ID
 | --- | --- |
 | `on-chain/` | Aiken validators + ContractsLibrary deps → `blueprint/plutus.json` |
 | `off-chain/` | TypeScript / MeshJS SDK (`cetone-off-chain`) |
-| `frontend/` | Vite + React Operate UI + marketing site |
-| `extension/` | Chrome MV3 CIP-30 Everyday wallet |
+| `frontend/` | Vite + React wallet app + marketing site |
+| `extension/` | Chrome MV3 CIP-30 Spending wallet |
 | `devnet/` | Yaci DevKit integration harness |
 | `spec/` | Protocol notes |
 | `third_party/` | Vendored / attributed third-party material |

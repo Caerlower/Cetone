@@ -47,7 +47,7 @@ flowchart LR
   HKDF --> Everyday[Everyday Ed25519]
   HKDF --> PQ[SLH-DSA seed]
 
-  UI[Operate UI] --> SDK[cetone-off-chain]
+  UI[Web wallet] --> SDK[cetone-off-chain]
   Ext[CIP-30 Extension] --> Everyday
   SDK --> CL["ContractsLibrary MeshJS"]
   SDK --> BF[Blockfrost Preprod]
@@ -60,7 +60,7 @@ flowchart LR
 | --- | --- |
 | On-chain | Aiken Plutus V3 + ContractsLibrary `smart_wallet`, `authorization`, vesting |
 | Off-chain | TypeScript, MeshJS 2, `@contracts-library/meshjs` `0.2.0` |
-| App | Vite + React (Operate + marketing) |
+| App | Vite + React (wallet + marketing) |
 | Extension | Chrome MV3 · `window.cardano.cetone` |
 | Network | Cardano Preprod · Protocol Version 11 |
 
@@ -73,7 +73,8 @@ cetone/
 ├── on-chain/          # Aiken validators → blueprint
 ├── off-chain/         # MeshJS SDK + tests + solver / deploy scripts
 ├── frontend/          # Vite React app (just frontend)
-├── extension/         # Chrome CIP-30 Everyday wallet
+├── extension/         # Chrome CIP-30 Spending wallet
+├── landing-page.png   # Marketing hero product screenshot
 ├── blueprint/         # Generated plutus.json (CIP-57)
 ├── devnet/            # Yaci DevKit e2e harness
 ├── spec/              # Protocol notes
@@ -104,21 +105,18 @@ just test               # Aiken checks + off-chain + Yaci DevKit e2e
 just build-extension    # Chrome MV3 → extension/dist
 
 cp .env.example .env.local
-# set VITE_BLOCKFROST_PROJECT_ID=preprod...
-just frontend           # Operate UI against Preprod
+# set VITE_BLOCKFROST_PROJECT_ID=preprod...  (never pasted in the UI)
+just frontend           # Web wallet against Preprod
 ```
 
-Or without a file:
-
-```bash
-VITE_BLOCKFROST_PROJECT_ID=preprodYourKeyHere just frontend
-```
+`just frontend` also syncs `BLOCKFROST_PROJECT_ID` from `off-chain/.env` into `.env.local` when present. Optional `VITE_LLM_API_KEY` enables freer Chat phrasing; without it, built-in command grammar still works.
 
 Other tasks:
 
 ```bash
-just solver             # Fill open swap orders on Preprod (demo rate 1 ADA = 2 CETUSD)
-just mint-test-token    # Mint demo CETUSD with the solver key
+just frontend           # Starts Vite + the Preprod swap solver automatically
+just solver             # Optional: run the market solver alone
+# Claim tUSDM for your wallet (or the solver) at https://tusdm.moneta.global/
 ```
 
 ---
@@ -150,7 +148,7 @@ Deployed on **Cardano Preprod** (PV 11.0, `max_tx_size = 16,384`). Canonical JSO
 | **`swap_order` Script Hash** | `b6b51d0ebbb1be6989f2b35d22a67726783102ce2e0ada2a148c0c1b` |
 | **`pq_vesting` Script Address** | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
 | **`pq_vesting` Script Hash** | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
-| **Demo Token (`CETUSD`) Policy ID** | `8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf` |
+| **Preprod Market Token (`tUSDM`) Policy ID** | `16a55b2a349361ff88c03788f93e1e966e5d689605d044fef722ddde` (asset `0014df10745553444d`, 6 decimals, [claim](https://tusdm.moneta.global/)) |
 | **Everyday Address** | `addr_test1qrfa99qta5cpm6wf6v8cr23j6fwzhrqj8uqnnltqswf2r9saqac59huv820u08vlfntd92j0qraex5z7ad27829dcekqs6w9sz` |
 | **Everyday Stake Address** | `stake_test1uqwswu2zm7xr4878nk05e4kj4f8sp7un2p0wk40r4zkuvmqxphv78` |
 | **Solver Address** | `addr_test1qq5xg8azpu66ckmn5e3em0yzjj2ups3jf5tdjsgrwchycqazuxq4rnk86809xw72mvpxv9gxzpj5z26luurmtfmma9us8dxztp` |
@@ -166,17 +164,16 @@ Deployed on **Cardano Preprod** (PV 11.0, `max_tx_size = 16,384`). Canonical JSO
 | 3 | Move to Protected (5 ADA) | 265 B | 0.167085 ADA | 5516934 | [tx](https://preprod.cardanoscan.io/transaction/f593143a196a35d4d6b75532f111e72ad197806dd6ff8786900a4d439130833c) |
 | 4 | Send from Protected (SLH-DSA) | 16,070 B | 1.257683 ADA | 5516935 | [tx](https://preprod.cardanoscan.io/transaction/cf271255457dbcd645fa292f57e4653be2419fc7b4aa8b5150446ecb70dc7095) |
 | 5 | Move to Everyday (SLH-DSA) | 16,070 B | 1.257683 ADA | 5516941 | [tx](https://preprod.cardanoscan.io/transaction/63186a8d1ad545923f943dae0c6796fd152d17184cddd590ffee7b152d523ffe) |
-| 6 | Mint `1,000,000 CETUSD` | 416 B | 0.173729 ADA | 5517020 | [tx](https://preprod.cardanoscan.io/transaction/56e6fbbbd56a169b0ef31e96b893fe26c6f29612f0ef85a228565dd485120e9e) |
-| 7 | Swap create (Protected) | 16,236 B | 1.282295 ADA | 5517023 | [tx](https://preprod.cardanoscan.io/transaction/f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f) |
-| 8 | Swap fill (Solver) | 1,482 B | 0.227416 ADA | 5517025 | [tx](https://preprod.cardanoscan.io/transaction/66558379f20076f799b5d9797996f509e73b5be542ce0d27337f4f2fffa886ee) |
-| 9 | Swap create (Everyday) | 441 B | 0.174961 ADA | 5517028 | [tx](https://preprod.cardanoscan.io/transaction/c4b153220a48335e2bc7df11d6aa14b1063f6dc70cd0f1a18a044084cf7d7629) |
-| 10 | Swap cancel | 1,407 B | 0.219663 ADA | 5517031 | [tx](https://preprod.cardanoscan.io/transaction/d83eb9aa0d7b1ef2c20ef35b6edc8d6c5704ef0631c9aa5d066af626758daa2e) |
-| 11 | Stream create (Protected) | 16,308 B | 1.302771 ADA | 5517530 | [tx](https://preprod.cardanoscan.io/transaction/392d506ffcf5519d54d786335b5edc71f45e65379442bb59c7cb29eb7da1d3fa) |
-| 12 | Stream claim (Protected PQ) | 13,516 B | 1.180644 ADA | 5517531 | [tx](https://preprod.cardanoscan.io/transaction/495aebae617a49f2add0a2c58e7d0ab768895cd3f7167709bff77277f9b9fe1d) |
-| 13 | Stream create (Everyday) | 386 B | 0.172409 ADA | 5517532 | [tx](https://preprod.cardanoscan.io/transaction/5f2fd3fa7aee125c2ae9b56a96d8c70533cdc2eb5efe350670d167d9a3842538) |
-| 14 | Stream reclaim | 2,325 B | 0.262239 ADA | 5517533 | [tx](https://preprod.cardanoscan.io/transaction/42df47447fb66ba26362950d8ad12295a5237b894176f9a9e2dad59f20cfcf74) |
-| 15 | Payment request (CIP-20 `674`) | 393 B | 0.172717 ADA | 5517606 | [tx](https://preprod.cardanoscan.io/transaction/a8281e36fb55343ddd963cf16807011a3217fd0f941b7d3d5d1d79409a3ed7ac) |
-| 16 | Everyday stake register + delegate | 437 B | 0.174653 ADA | 5517591 | [tx](https://preprod.cardanoscan.io/transaction/95ed4a55aad5af2685551125acd0a392637eda37782634f22cac6be261f64918) |
+| 6 | Swap create (Protected) | 16,236 B | 1.282295 ADA | 5517023 | [tx](https://preprod.cardanoscan.io/transaction/f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f) |
+| 7 | Swap fill (Solver) | 1,482 B | 0.227416 ADA | 5517025 | [tx](https://preprod.cardanoscan.io/transaction/66558379f20076f799b5d9797996f509e73b5be542ce0d27337f4f2fffa886ee) |
+| 8 | Swap create (Everyday) | 441 B | 0.174961 ADA | 5517028 | [tx](https://preprod.cardanoscan.io/transaction/c4b153220a48335e2bc7df11d6aa14b1063f6dc70cd0f1a18a044084cf7d7629) |
+| 9 | Swap cancel | 1,407 B | 0.219663 ADA | 5517031 | [tx](https://preprod.cardanoscan.io/transaction/d83eb9aa0d7b1ef2c20ef35b6edc8d6c5704ef0631c9aa5d066af626758daa2e) |
+| 10 | Stream create (Protected) | 16,308 B | 1.302771 ADA | 5517530 | [tx](https://preprod.cardanoscan.io/transaction/392d506ffcf5519d54d786335b5edc71f45e65379442bb59c7cb29eb7da1d3fa) |
+| 11 | Stream claim (Protected PQ) | 13,516 B | 1.180644 ADA | 5517531 | [tx](https://preprod.cardanoscan.io/transaction/495aebae617a49f2add0a2c58e7d0ab768895cd3f7167709bff77277f9b9fe1d) |
+| 12 | Stream create (Everyday) | 386 B | 0.172409 ADA | 5517532 | [tx](https://preprod.cardanoscan.io/transaction/5f2fd3fa7aee125c2ae9b56a96d8c70533cdc2eb5efe350670d167d9a3842538) |
+| 13 | Stream reclaim | 2,325 B | 0.262239 ADA | 5517533 | [tx](https://preprod.cardanoscan.io/transaction/42df47447fb66ba26362950d8ad12295a5237b894176f9a9e2dad59f20cfcf74) |
+| 14 | Payment request (CIP-20 `674`) | 393 B | 0.172717 ADA | 5517606 | [tx](https://preprod.cardanoscan.io/transaction/a8281e36fb55343ddd963cf16807011a3217fd0f941b7d3d5d1d79409a3ed7ac) |
+| 15 | Everyday stake register + delegate | 437 B | 0.174653 ADA | 5517591 | [tx](https://preprod.cardanoscan.io/transaction/95ed4a55aad5af2685551125acd0a392637eda37782634f22cac6be261f64918) |
 
 ---
 
@@ -184,7 +181,7 @@ Deployed on **Cardano Preprod** (PV 11.0, `max_tx_size = 16,384`). Canonical JSO
 
 - **Validators** (`on-chain/validators/`): `pq_smart_wallet`, `swap_order`, `pq_vesting` — composed with ContractsLibrary authorization / smart-wallet / linear vesting; unit tests included.
 - **Off-chain SDK**: PQ Plutus Data + V3 intent digest, two-pass `patchAndSignPqTx`, HKDF dual-account auth, swaps, vesting, payment requests, staking, solver.
-- **Operate UI + CIP-30 extension**: Dual balances, swap, streams/payroll, pay links/QR, staking, confirmation cards, intent chat.
+- **Web wallet + CIP-30 extension**: Dual balances, swap, streams/payroll, pay links/QR, staking, confirmation cards, intent chat.
 
 ---
 

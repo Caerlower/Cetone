@@ -42,9 +42,10 @@ solver *ARGS: build-on-chain build-off-chain
     @echo '{{BOLD + CYAN}}▶ off-chain · running · Swap Solver{{NORMAL}}'
     cd off-chain && npx tsx scripts/solver.ts {{ARGS}}
 
-mint-test-token: build-off-chain
-    @echo '{{BOLD + CYAN}}▶ off-chain · minting · CETUSD test token (Preprod){{NORMAL}}'
-    cd off-chain && npx tsx scripts/solver.ts --mint-demo-token --once
+mint-test-token:
+    @echo '{{BOLD + CYAN}}▶ Claim Preprod tUSDM (Moneta){{NORMAL}}'
+    @echo 'Open https://tusdm.moneta.global/ and paste your Everyday addr_test1… address.'
+    @echo 'The frontend also starts the swap solver automatically — no manual just solver needed.'
 
 # --- Chrome Extension (CIP-30 Everyday Account) ---
 build-extension: build-off-chain

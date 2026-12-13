@@ -12,7 +12,6 @@ import {
   BlockfrostProvider,
   deserializeAddress,
   MeshWallet,
-  stringToHex,
 } from "@meshsdk/core";
 import {
   buildCip20RequestMetadata,
@@ -23,6 +22,8 @@ import {
   currentRpId,
   DEFAULT_LLM_BASE_URL,
   DEFAULT_LLM_MODEL,
+  DEFAULT_RECOVERY_GRACE_MS,
+  MIN_PROTECTED_VAULT_LOVELACE,
   deriveAccountsFromMasterSecret,
   type DerivedCetoneAccounts,
   detectPrfSupport,
@@ -33,18 +34,43 @@ import {
   type PaymentRequest,
   type PaymentRequestStatus,
   parsePaymentRequestUrl,
+  DEX_ADA_UNIT,
+  DEX_VENUES,
+  type DexQuote,
+  type DexToken,
+  type DexVenueId,
+  fetchAdaMicroPerStable,
+  formatDexAmount,
+  isLikelyUsdStable,
+  listDexTokens,
+  parseDexAmountToBase,
+  prepareDexSwap,
+  quoteSwap,
+  resolveDexTokenByTicker,
+  formatStableAmount,
+  parseStableToBaseUnits,
+  PREPROD_MARKET_DECIMALS,
+  PREPROD_MARKET_FAUCET_URL,
+  PREPROD_MARKET_FALLBACK_MICRO_PER_ADA,
+  PREPROD_MARKET_POLICY_ID,
+  PREPROD_MARKET_TOKEN_NAME,
+  PREPROD_MARKET_TOKEN_NAME_HEX,
+  PREPROD_MARKET_UNIT,
+  PREPROD_STABLECOINS,
   PREPROD_STAKE_POOLS,
   type PreparedEverydayStakeAction,
   prepareDelegateEveryday,
   prepareWithdrawEverydayRewards,
   type SwapOrderUtxo,
   parseCommandWithOptionalLlm,
+  type ParsedCommand,
   type PreparedProtectedSetup,
   type PreparedTransfer,
   PrfUnsupportedError,
   type PrfSupportStatus,
   type ProtectedBalanceSummary,
   resolvePreprodHandle,
+  resolveWantedToken,
   restoreAccountsFromRecoveryCode,
   type SeedUtxo,
   type SwapOrderStatus,
@@ -61,6 +87,13 @@ type Screen = "welcome" | "backup" | "restore" | "wallet";
 type AuthMode = "passkey-prf" | "recovery-only";
 type BalanceChoice = "everyday" | "protected";
 
+/** User-facing name for the normal (non-Protected) balance. */
+const SPENDING_LABEL = "Spending";
+
+function accountLabel(choice: BalanceChoice | "everyday" | "protected"): string {
+  return choice === "protected" ? "Protected" : SPENDING_LABEL;
+}
+
 type TrackedOrder = {
   ref: string;
   txHash: string;
@@ -68,21 +101,28 @@ type TrackedOrder = {
   offeredLovelace: bigint;
   wantedPolicy: string;
   wantedNameHex: string;
+  wantedTicker?: string;
+  wantedDecimals?: number;
   minAmount: bigint;
   deadline: number;
-  status: SwapOrderStatus;
+  status: SwapOrderStatus | "submitted";
+  venueLabel?: string;
   openOrder?: SwapOrderUtxo;
 };
 
 type PendingOrderAction =
   | {
-      kind: "create-order";
-      from: BalanceChoice;
+      kind: "create-dex-swap";
+      from: "everyday";
       offeredLovelace: bigint;
       wantedPolicy: string;
       wantedNameHex: string;
+      wantedTicker: string;
+      wantedDecimals: number;
       minAmount: bigint;
-      deadline: number;
+      expectedOut: bigint;
+      venue: string;
+      venueLabel: string;
     }
   | { kind: "cancel-order"; ref: string };
 
@@ -99,10 +139,6 @@ type ActiveModal =
       orderAction?: PendingOrderAction;
     }
   | { kind: "confirm-setup"; prepared: PreparedProtectedSetup };
-
-const DEFAULT_DEMO_TOKEN_NAME = "CETUSD";
-const DEFAULT_DEMO_TOKEN_POLICY =
-  "8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf";
 
 function hexToAsciiLabel(hex: string): string {
   if (!hex) return "(unnamed)";
@@ -133,6 +169,274 @@ function formatNativeTokens(
     });
 }
 
+type ClassifiedHolding = {
+  unit: string;
+  name: string;
+  policyId: string;
+  qty: bigint;
+  kind: "token" | "nft";
+  displayQty: string;
+  account: "everyday" | "protected";
+};
+
+function classifyHoldings(
+  assets: Asset[],
+  account: "everyday" | "protected",
+): ClassifiedHolding[] {
+  return formatNativeTokens(assets).map((tok) => {
+    // Protected setup mint — show as vault NFT, not a random "CETONE" token
+    if (tok.name === "CETONE" && tok.qty === 1n) {
+      return {
+        ...tok,
+        name: "Protected vault",
+        kind: "nft" as const,
+        displayQty: "1",
+        account,
+      };
+    }
+    const known = PREPROD_STABLECOINS.find(
+      (s) =>
+        s.policyId === tok.policyId && s.assetNameHex === tok.unit.slice(56),
+    );
+    if (known) {
+      return {
+        ...tok,
+        name: known.ticker,
+        kind: "token" as const,
+        displayQty: formatStableAmount(tok.qty, known.decimals, known.ticker),
+        account,
+      };
+    }
+    const isNft = tok.qty === 1n;
+    return {
+      ...tok,
+      kind: isNft ? ("nft" as const) : ("token" as const),
+      displayQty: isNft ? "1" : `${tok.qty.toLocaleString()} ${tok.name}`,
+      account,
+    };
+  });
+}
+
+function activityKindFromLabel(label: string): ActivityKind {
+  const l = label.toLowerCase();
+  if (l.includes("swap")) return l.includes("cancel") ? "cancel" : "swap";
+  if (l.includes("stream") || l.includes("claim") || l.includes("reclaim"))
+    return "stream";
+  if (l.includes("stake") || l.includes("delegat") || l.includes("withdraw"))
+    return "stake";
+  if (l.includes("protected") && l.includes("created")) return "setup";
+  if (l.includes("send") || l.includes("move") || l.includes("pay"))
+    return "send";
+  return "other";
+}
+
+function activityDayLabel(at: number): string {
+  const d = new Date(at);
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startThat = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round(
+    (startToday.getTime() - startThat.getTime()) / 86_400_000,
+  );
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  return d.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function activityKindLabel(kind: ActivityKind): string {
+  switch (kind) {
+    case "swap":
+      return "Swap";
+    case "cancel":
+      return "Cancelled";
+    case "send":
+      return "Transfer";
+    case "stream":
+      return "Stream";
+    case "stake":
+      return "Stake";
+    case "setup":
+      return "Setup";
+    default:
+      return "Activity";
+  }
+}
+
+function swapWantedDisplay(
+  wantedPolicy: string,
+  wantedNameHex: string,
+  minAmount: bigint,
+): { ticker: string; formatted: string } {
+  const known = PREPROD_STABLECOINS.find(
+    (s) =>
+      s.policyId === wantedPolicy && s.assetNameHex === wantedNameHex,
+  );
+  if (known) {
+    return {
+      ticker: known.ticker,
+      formatted: formatStableAmount(minAmount, known.decimals, known.ticker),
+    };
+  }
+  const ticker = hexToAsciiLabel(wantedNameHex);
+  return {
+    ticker,
+    formatted: `${minAmount.toLocaleString()} ${ticker}`,
+  };
+}
+
+function formatTokenAmount(amount: bigint, nameHex: string): string {
+  const label = hexToAsciiLabel(nameHex);
+  return `${amount.toLocaleString()} ${label}`;
+}
+
+/** Display approx amounts with ~ (never ≥). */
+function chatApproxText(text: string): string {
+  return text
+    .replace(/≥\s*/g, "~")
+    .replace(/≈\s*/g, "~")
+    .replace(/~\s+/g, "~");
+}
+
+/** One-line meta for compact chat cards (ChatGPT-sized). */
+function chatCardMetaLine(
+  rows: Array<{ label: string; value: string }> | undefined,
+): string | null {
+  if (!rows?.length) return null;
+  const alias: Record<string, string> = {
+    pay: "pay",
+    "get ~": "get",
+    "get ≥": "get",
+    paid: "paid",
+    "you paid": "paid",
+    "min receive": "get",
+    "you get ≥": "get",
+    "you get": "get",
+    via: "via",
+    venue: "via",
+    fee: "fee",
+    "network fee": "fee",
+    to: "to",
+    amount: "amount",
+    spending: "spending",
+    protected: "protected",
+  };
+  const picked = new Map<string, string>();
+  for (const row of rows) {
+    const key = alias[row.label.trim().toLowerCase()];
+    if (!key || picked.has(key)) continue;
+    picked.set(key, chatApproxText(row.value));
+  }
+  const order = [
+    "pay",
+    "paid",
+    "get",
+    "via",
+    "fee",
+    "from",
+    "to",
+    "amount",
+    "spending",
+    "protected",
+  ];
+  const parts = order
+    .map((k) => picked.get(k))
+    .filter((v): v is string => Boolean(v));
+  if (parts.length === 0) {
+    return rows
+      .slice(0, 2)
+      .map((r) => chatApproxText(r.value))
+      .join(" · ");
+  }
+  return parts.slice(0, 3).join(" · ");
+}
+
+function streamVestingTotals(stream: VestingStreamUtxo): {
+  adaTotal: bigint;
+  tokens: Array<{ policyId: string; assetNameHex: string; total: bigint }>;
+} {
+  let adaTotal = 0n;
+  const tokens: Array<{
+    policyId: string;
+    assetNameHex: string;
+    total: bigint;
+  }> = [];
+  for (const a of stream.datum.vesting) {
+    if (a.policyId === "") adaTotal += a.total;
+    else
+      tokens.push({
+        policyId: a.policyId,
+        assetNameHex: a.assetName,
+        total: a.total,
+      });
+  }
+  return { adaTotal, tokens };
+}
+
+function streamPrimaryLabel(stream: VestingStreamUtxo): string {
+  const { adaTotal, tokens } = streamVestingTotals(stream);
+  const parts: string[] = [];
+  if (adaTotal > 0n) parts.push(formatAda(adaTotal));
+  for (const t of tokens) {
+    const known = PREPROD_STABLECOINS.find(
+      (s) =>
+        s.policyId === t.policyId && s.assetNameHex === t.assetNameHex,
+    );
+    parts.push(
+      known
+        ? formatStableAmount(t.total, known.decimals, known.ticker)
+        : formatTokenAmount(t.total, t.assetNameHex),
+    );
+  }
+  return parts.length > 0 ? parts.join(" + ") : "0 ADA";
+}
+
+function streamProgressPct(stream: VestingStreamUtxo, nowMs: number): number {
+  const { startTime, endTime } = stream.datum;
+  if (nowMs <= startTime) return 0;
+  if (nowMs >= endTime) return 100;
+  const span = endTime - startTime;
+  if (span <= 0) return 100;
+  return Math.min(100, Math.max(0, ((nowMs - startTime) / span) * 100));
+}
+
+function streamRatePerDayLabel(stream: VestingStreamUtxo): string {
+  const { startTime, endTime } = stream.datum;
+  const days = Math.max((endTime - startTime) / 86_400_000, 1 / 86_400);
+  const { adaTotal, tokens } = streamVestingTotals(stream);
+  const parts: string[] = [];
+  if (adaTotal > 0n) {
+    const adaPerDay = Number(adaTotal) / 1e6 / days;
+    parts.push(`${adaPerDay.toFixed(adaPerDay >= 1 ? 2 : 4)} ADA/day`);
+  }
+  for (const t of tokens) {
+    const known = PREPROD_STABLECOINS.find(
+      (s) =>
+        s.policyId === t.policyId && s.assetNameHex === t.assetNameHex,
+    );
+    if (known) {
+      const perDay = Number(t.total) / 10 ** known.decimals / days;
+      parts.push(
+        `${perDay.toFixed(perDay >= 1 ? 2 : 4)} ${known.ticker}/day`,
+      );
+    } else {
+      const perDay = Number(t.total) / days;
+      parts.push(
+        `${perDay.toFixed(perDay >= 1 ? 2 : 4)} ${hexToAsciiLabel(t.assetNameHex)}/day`,
+      );
+    }
+  }
+  return parts.join(" · ") || "—";
+}
+
+function toLocalDatetimeValue(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 type ActiveSession = {
   mode: AuthMode;
   accounts: DerivedCetoneAccounts;
@@ -141,17 +445,70 @@ type ActiveSession = {
   rpId: string;
 };
 
-type LastTxNotice = {
+type ActivityKind =
+  | "swap"
+  | "cancel"
+  | "send"
+  | "stream"
+  | "stake"
+  | "setup"
+  | "other";
+
+type ActivityItem = {
+  id: string;
+  kind: ActivityKind;
   label: string;
+  title: string;
+  subtitle?: string;
+  amount?: string;
+  secondaryAmount?: string;
   txHash: string;
+  at: number;
+  meta?: Array<{ label: string; value: string }>;
 };
+
+type DetailSheet =
+  | null
+  | { kind: "activity"; item: ActivityItem }
+  | { kind: "order"; order: TrackedOrder }
+  | { kind: "holding"; holding: ClassifiedHolding };
+
+type ToastNotice = {
+  id: string;
+  kind: "ok" | "progress" | "error";
+  title: string;
+  body?: string;
+  href?: string;
+};
+
+function shortAddr(addr: string, head = 10, tail = 8): string {
+  if (addr.length <= head + tail + 1) return addr;
+  return `${addr.slice(0, head)}…${addr.slice(-tail)}`;
+}
+
+function protectedSpendableLovelace(bal: ProtectedBalanceSummary): bigint {
+  const vaultFree =
+    bal.walletLovelace > MIN_PROTECTED_VAULT_LOVELACE
+      ? bal.walletLovelace - MIN_PROTECTED_VAULT_LOVELACE
+      : 0n;
+  return bal.ordinaryLovelace + vaultFree;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function formatAda(lovelace: bigint): string {
   const neg = lovelace < 0n;
   const abs = neg ? -lovelace : lovelace;
   const whole = abs / 1_000_000n;
-  const frac = (abs % 1_000_000n).toString().padStart(6, "0");
-  return `${neg ? "-" : ""}${whole.toLocaleString()}.${frac} ADA`;
+  const fracRaw = (abs % 1_000_000n).toString().padStart(6, "0");
+  const frac = fracRaw.replace(/0+$/, "");
+  const amount =
+    frac.length === 0
+      ? whole.toLocaleString()
+      : `${whole.toLocaleString()}.${frac}`;
+  return `${neg ? "-" : ""}${amount} ADA`;
 }
 
 function parseAdaToLovelace(input: string): bigint {
@@ -187,11 +544,13 @@ function isExtensionAuthRequest(): boolean {
   );
 }
 
-/** Push Everyday session into the Chrome extension via content-script bridge. */
+/** Push Everyday + Protected session into the Chrome extension via content-script bridge. */
 function pushSessionToExtension(
   words: string[],
   address: string,
   credentialId?: string,
+  pq?: { publicKeyHex: string; secretKeyHex: string },
+  seedUtxo?: SeedUtxo,
 ): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
     const onMsg = (event: MessageEvent) => {
@@ -212,6 +571,9 @@ function pushSessionToExtension(
         words,
         address,
         credentialId,
+        pqPublicKeyHex: pq?.publicKeyHex,
+        pqSecretKeyHex: pq?.secretKeyHex,
+        seedUtxo: seedUtxo ?? null,
       },
       window.location.origin,
     );
@@ -235,13 +597,21 @@ export function App() {
   );
   const [extensionAuth] = useState(() => isExtensionAuthRequest());
   const [extensionAuthDone, setExtensionAuthDone] = useState(false);
-  const envBlockfrostKey = (
-    import.meta.env.VITE_BLOCKFROST_PROJECT_ID ?? ""
-  ).trim();
-  const initialKey =
-    envBlockfrostKey && !envBlockfrostKey.includes("YourProjectIdHere")
-      ? envBlockfrostKey
-      : "";
+  const [extensionSyncNote, setExtensionSyncNote] = useState<string | null>(
+    null,
+  );
+  const extensionLinkedAddr = useRef<string | null>(null);
+  // Product-owned network + intent config (from `.env.local` / build env).
+  // Never prompted in the UI — users just open the wallet.
+  const blockfrostKey = (() => {
+    const raw = (import.meta.env.VITE_BLOCKFROST_PROJECT_ID ?? "").trim();
+    return raw && !raw.includes("YourProjectIdHere") ? raw : "";
+  })();
+  const llmApiKey = (import.meta.env.VITE_LLM_API_KEY ?? "").trim();
+  const llmBaseUrl =
+    (import.meta.env.VITE_LLM_BASE_URL ?? "").trim() || DEFAULT_LLM_BASE_URL;
+  const llmModel =
+    (import.meta.env.VITE_LLM_MODEL ?? "").trim() || DEFAULT_LLM_MODEL;
 
   const [screen, setScreen] = useState<Screen>("welcome");
   const [prfStatus, setPrfStatus] = useState<PrfSupportStatus | null>(null);
@@ -251,12 +621,12 @@ export function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [signingProgress, setSigningProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lastTx, setLastTx] = useState<LastTxNotice | null>(null);
-
-  // User-supplied or .env Blockfrost Preprod API key (in memory only)
-  const [blockfrostKey, setBlockfrostKey] = useState<string>(initialKey);
-  const [blockfrostInput, setBlockfrostInput] = useState<string>(initialKey);
-  const [editingKey, setEditingKey] = useState<boolean>(initialKey === "");
+  const [activity, setActivity] = useState<ActivityItem[]>([]);
+  const [activityFilter, setActivityFilter] = useState<
+    "all" | ActivityKind
+  >("all");
+  const [toasts, setToasts] = useState<ToastNotice[]>([]);
+  const toastTimers = useRef<Record<string, number>>({});
 
   // Strictly in-memory wallet session — NO secrets ever persisted to disk
   const [session, setSession] = useState<ActiveSession | null>(null);
@@ -279,13 +649,18 @@ export function App() {
     useState<ProtectedBalanceSummary | null>(null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
 
-  // Swap form & Orders state
+  // Swap form & Orders state (Preprod Minswap V2 + Relay-style venue picker)
   const [swapFrom, setSwapFrom] = useState<BalanceChoice>("everyday");
   const [swapOfferAda, setSwapOfferAda] = useState("5");
-  const [swapPolicyId, setSwapPolicyId] = useState(DEFAULT_DEMO_TOKEN_POLICY);
-  const [swapAssetName, setSwapAssetName] = useState(DEFAULT_DEMO_TOKEN_NAME);
-  const [swapMinReceived, setSwapMinReceived] = useState("10");
-  const [swapExpiryMins, setSwapExpiryMins] = useState("30");
+  const [swapTokenOut, setSwapTokenOut] = useState<DexToken | null>(null);
+  const [swapTokenOptions, setSwapTokenOptions] = useState<DexToken[]>([]);
+  const [swapTokenLoading, setSwapTokenLoading] = useState(false);
+  const [swapPreferredDex, setSwapPreferredDex] =
+    useState<DexVenueId>("auto");
+  const [swapQuote, setSwapQuote] = useState<DexQuote | null>(null);
+  const [swapQuoteLoading, setSwapQuoteLoading] = useState(false);
+  const [swapQuoteError, setSwapQuoteError] = useState<string | null>(null);
+  const [adaUsd, setAdaUsd] = useState<number | null>(null);
   const [trackedOrders, setTrackedOrders] = useState<
     Record<string, TrackedOrder>
   >({});
@@ -303,9 +678,16 @@ export function App() {
   const [commandSendFrom, setCommandSendFrom] =
     useState<BalanceChoice>("everyday");
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
-  const [chatLog, setChatLog] = useState<
-    Array<{ id: string; role: "user" | "assistant" | "system"; text: string }>
-  >([
+  type ChatCard = {
+    id: string;
+    role: "user" | "assistant" | "system";
+    text: string;
+    tone?: "plain" | "intent" | "receipt" | "error" | "info";
+    rows?: Array<{ label: string; value: string }>;
+    href?: string;
+    hrefLabel?: string;
+  };
+  const [chatLog, setChatLog] = useState<ChatCard[]>([
     {
       id: "welcome",
       role: "system",
@@ -313,21 +695,141 @@ export function App() {
     },
   ]);
   const chatLogRef = useRef<HTMLDivElement>(null);
+  /** Intent card waiting to flip into a receipt after sign. */
+  const pendingIntentChatIdRef = useRef<string | null>(null);
 
   function pushChat(
     role: "user" | "assistant" | "system",
     text: string,
-  ) {
+    extra?: Omit<ChatCard, "id" | "role" | "text">,
+  ): string {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setChatLog((prev) => [
       ...prev,
-      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, role, text },
+      {
+        id,
+        role,
+        text,
+        ...extra,
+      },
     ]);
+    if (extra?.tone === "intent") {
+      pendingIntentChatIdRef.current = id;
+    }
+    return id;
+  }
+
+  function dismissToast(id: string) {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const timer = toastTimers.current[id];
+    if (timer) {
+      window.clearTimeout(timer);
+      delete toastTimers.current[id];
+    }
+  }
+
+  function pushToast(toast: Omit<ToastNotice, "id"> & { id?: string }, ttlMs = 6500) {
+    const id = toast.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => {
+      const withoutDup = prev.filter((t) => t.id !== id);
+      return [...withoutDup, { ...toast, id } as ToastNotice].slice(-4);
+    });
+    const existing = toastTimers.current[id];
+    if (existing) window.clearTimeout(existing);
+    if (ttlMs > 0) {
+      toastTimers.current[id] = window.setTimeout(() => dismissToast(id), ttlMs);
+    }
+    return id;
+  }
+
+  function recordActivity(input: {
+    title: string;
+    txHash: string;
+    kind?: ActivityKind;
+    subtitle?: string;
+    amount?: string;
+    secondaryAmount?: string;
+    meta?: Array<{ label: string; value: string }>;
+  }) {
+    const explorer = `https://preprod.cardanoscan.io/transaction/${input.txHash}`;
+    const label = input.secondaryAmount
+      ? `${input.title} · ${input.amount ?? ""} → ${input.secondaryAmount}`.replace(
+          /\s+/g,
+          " ",
+        ).trim()
+      : input.amount
+        ? `${input.title} (${input.amount})`
+        : input.title;
+    const item: ActivityItem = {
+      id: `${Date.now()}-${input.txHash.slice(0, 8)}`,
+      kind: input.kind ?? activityKindFromLabel(input.title),
+      label,
+      title: input.title,
+      subtitle: input.subtitle,
+      amount: input.amount,
+      secondaryAmount: input.secondaryAmount,
+      txHash: input.txHash,
+      at: Date.now(),
+      meta: input.meta,
+    };
+    setActivity((prev) => [item, ...prev].slice(0, 80));
+    pushToast({
+      kind: "ok",
+      title: input.secondaryAmount
+        ? `${input.amount ?? ""} → ${input.secondaryAmount}`
+        : label,
+      body: shortAddr(input.txHash, 10, 8),
+      href: explorer,
+    });
+
+    // Flip the pending Review card into Confirmed (one box, not two).
+    const receiptText =
+      input.secondaryAmount && input.amount
+        ? `${input.title} · ${input.amount} → ${input.secondaryAmount}`
+        : input.amount
+          ? `${input.title} · ${input.amount}`
+          : input.title;
+    const receiptPatch = {
+      role: "assistant" as const,
+      text: chatApproxText(receiptText),
+      tone: "receipt" as const,
+      rows: [
+        ...(input.meta ?? []).map((r) => ({
+          label: r.label,
+          value: chatApproxText(r.value),
+        })),
+        { label: "Tx", value: shortAddr(input.txHash, 10, 8) },
+      ],
+      href: explorer,
+      hrefLabel: "View on Cardanoscan",
+    };
+    const pendingId = pendingIntentChatIdRef.current;
+    pendingIntentChatIdRef.current = null;
+    setChatLog((prev) => {
+      const targetId =
+        pendingId && prev.some((m) => m.id === pendingId)
+          ? pendingId
+          : [...prev].reverse().find((m) => m.tone === "intent")?.id;
+      if (targetId) {
+        return prev.map((m) =>
+          m.id === targetId ? { ...m, ...receiptPatch } : m,
+        );
+      }
+      return [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ...receiptPatch,
+        },
+      ];
+    });
   }
 
   // Sidebar panes
   type WalletPane =
     | "chat"
     | "balances"
+    | "activity"
     | "swap"
     | "streams"
     | "stake"
@@ -336,9 +838,12 @@ export function App() {
   const [walletTab, setWalletTab] = useState<WalletPane>(() => {
     if (typeof window === "undefined") return "chat";
     const pane = new URLSearchParams(window.location.search).get("pane");
+    // Legacy ?pane=assets redirects into Balances (merged).
+    if (pane === "assets") return "balances";
     const allowed: WalletPane[] = [
       "chat",
       "balances",
+      "activity",
       "swap",
       "streams",
       "stake",
@@ -349,6 +854,7 @@ export function App() {
       ? (pane as WalletPane)
       : "chat";
   });
+  const [detailSheet, setDetailSheet] = useState<DetailSheet>(null);
   const [sideNavOpen, setSideNavOpen] = useState(false);
   const [sideCollapsed, setSideCollapsed] = useState(false);
   const [stakeInfo, setStakeInfo] = useState<EverydayStakeInfo | null>(null);
@@ -357,6 +863,11 @@ export function App() {
     PREPROD_STAKE_POOLS[0]!.poolId,
   );
   const [customPoolInput, setCustomPoolInput] = useState("");
+  const [stakeAmountAda, setStakeAmountAda] = useState("");
+  const [stakeAmountTouched, setStakeAmountTouched] = useState(false);
+  const [pendingDelegateAfterMove, setPendingDelegateAfterMove] = useState<
+    string | null
+  >(null);
   const [pendingStakeAction, setPendingStakeAction] =
     useState<PreparedEverydayStakeAction | null>(null);
   const [allStreams, setAllStreams] = useState<VestingStreamUtxo[]>([]);
@@ -379,10 +890,17 @@ export function App() {
     Array<{
       req: PaymentRequest;
       url: string;
+      qrDataUrl: string;
       target: BalanceChoice;
       status: PaymentRequestStatus;
     }>
   >([]);
+  const [viewRequestQr, setViewRequestQr] = useState<{
+    label: string;
+    url: string;
+    qrDataUrl: string;
+  } | null>(null);
+  const [checkingPayRef, setCheckingPayRef] = useState<string | null>(null);
   const consumedRequestRefs = useMemo(() => new Set<string>(), []);
 
   useEffect(() => {
@@ -403,23 +921,40 @@ export function App() {
   }, []);
   const [streamFrom, setStreamFrom] = useState<BalanceChoice>("everyday");
   const [streamRecipient, setStreamRecipient] = useState("");
-  const [streamAmountAda, setStreamAmountAda] = useState("10");
+  const [streamAssetUnit, setStreamAssetUnit] = useState("lovelace");
+  const [streamAmount, setStreamAmount] = useState("10");
+  const [solverRunning, setSolverRunning] = useState(false);
+  const [solverAddress, setSolverAddress] = useState<string | null>(null);
+  const [marketNeedsFunds, setMarketNeedsFunds] = useState(false);
+  const [streamRecoveryDays, setStreamRecoveryDays] = useState("");
+  const [streamDurationKey, setStreamDurationKey] = useState("30d");
   const [streamStart, setStreamStart] = useState(() =>
-    new Date(Date.now() + 5 * 60_000).toISOString().slice(0, 16),
+    toLocalDatetimeValue(new Date(Date.now() + 5 * 60_000)),
   );
   const [streamEnd, setStreamEnd] = useState(() =>
-    new Date(Date.now() + 30 * 24 * 3_600_000).toISOString().slice(0, 16),
+    toLocalDatetimeValue(new Date(Date.now() + 30 * 24 * 3_600_000)),
   );
+  const [streamNowMs, setStreamNowMs] = useState(() => Date.now());
+  const [streamListTab, setStreamListTab] = useState<"incoming" | "outgoing">(
+    "incoming",
+  );
+  const [streamComposeMode, setStreamComposeMode] = useState<
+    "single" | "payroll"
+  >("single");
+  const [balancesHoldingsTab, setBalancesHoldingsTab] = useState<
+    "tokens" | "nfts"
+  >("tokens");
   const [payrollInput, setPayrollInput] = useState("");
   const [payrollRows, setPayrollRows] = useState<
-    Array<{ address: string; amountAda: string; lovelace: bigint; startMs: number; endMs: number }>
+    Array<{
+      address: string;
+      amountAda: string;
+      lovelace: bigint;
+      tokenTotal?: bigint;
+      startMs: number;
+      endMs: number;
+    }>
   >([]);
-
-  // Optional LLM API key in Settings (in memory only — app works fully without it)
-  const [llmApiKey, setLlmApiKey] = useState("");
-  const [llmBaseUrl, setLlmBaseUrl] = useState(DEFAULT_LLM_BASE_URL);
-  const [llmModel, setLlmModel] = useState(DEFAULT_LLM_MODEL);
-  const [editingLlm, setEditingLlm] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -461,16 +996,303 @@ export function App() {
     return { provider, everydayWallet, cetone };
   }, [session, blockfrostKey, seedUtxo]);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetchAdaMicroPerStable()
+      .then((micro) => {
+        if (!cancelled) setAdaUsd(Number(micro) / 1e6);
+      })
+      .catch(() => {
+        if (!cancelled) setAdaUsd(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!blockfrostKey) return;
+    let cancelled = false;
+    setSwapTokenLoading(true);
+    const bf: string | ((p: string) => Promise<unknown>) = protocolHandle
+      ? (p) => protocolHandle.provider.get(p)
+      : blockfrostKey;
+    listDexTokens({ blockfrost: bf, query: "", limit: 40 })
+      .then((tokens) => {
+        if (cancelled) return;
+        const withoutAda = tokens.filter((t) => t.unit !== DEX_ADA_UNIT);
+        setSwapTokenOptions(withoutAda);
+        setSwapTokenOut((prev) => {
+          if (prev && withoutAda.some((t) => t.unit === prev.unit)) return prev;
+          const preferred =
+            withoutAda.find(
+              (t) =>
+                t.ticker.toLowerCase() === "tusdm" ||
+                t.unit === PREPROD_MARKET_UNIT,
+            ) ??
+            withoutAda.find((t) => t.ticker.toLowerCase() === "usdcx") ??
+            withoutAda.find((t) => isLikelyUsdStable(t.ticker)) ??
+            withoutAda[0] ??
+            null;
+          return preferred;
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setSwapTokenOptions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSwapTokenLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [blockfrostKey, protocolHandle]);
+
+  useEffect(() => {
+    if (!blockfrostKey || !swapTokenOut) {
+      setSwapQuote(null);
+      return;
+    }
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      let amountIn: bigint;
+      try {
+        amountIn = parseDexAmountToBase(swapOfferAda.trim() || "0", 6);
+      } catch {
+        setSwapQuote(null);
+        setSwapQuoteError(null);
+        return;
+      }
+      if (amountIn <= 0n) {
+        setSwapQuote(null);
+        setSwapQuoteError(null);
+        return;
+      }
+      setSwapQuoteLoading(true);
+      setSwapQuoteError(null);
+      const bf: string | ((p: string) => Promise<unknown>) = protocolHandle
+        ? (p) => protocolHandle.provider.get(p)
+        : blockfrostKey;
+      quoteSwap({
+        blockfrost: bf,
+        tokenIn: DEX_ADA_UNIT,
+        tokenOut: swapTokenOut.unit,
+        amountIn,
+        slippageBps: 100,
+        preferredDex: swapPreferredDex,
+      })
+        .then((q) => {
+          if (cancelled) return;
+          setSwapQuote(q);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setSwapQuote(null);
+          setSwapQuoteError(
+            err instanceof Error ? err.message : String(err),
+          );
+        })
+        .finally(() => {
+          if (!cancelled) setSwapQuoteLoading(false);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [
+    blockfrostKey,
+    protocolHandle,
+    swapOfferAda,
+    swapTokenOut,
+    swapPreferredDex,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const ping = () => {
+      fetch("/api/solver/status")
+        .then((r) => r.json())
+        .then(
+          (data: { running?: boolean; solverAddress?: string | null }) => {
+            if (cancelled) return;
+            setSolverRunning(Boolean(data.running));
+            if (data.solverAddress) setSolverAddress(data.solverAddress);
+          },
+        )
+        .catch(() => {
+          if (!cancelled) setSolverRunning(false);
+        });
+    };
+    ping();
+    const id = window.setInterval(ping, 12_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  function logLooksLikeEmptyMarket(log: string): boolean {
+    const l = log.toLowerCase();
+    return (
+      l.includes("0 are available") ||
+      l.includes("insufficient_funds") ||
+      l.includes("are missing") ||
+      l.includes("inventory : 0") ||
+      l.includes("holds 0 tusdm") ||
+      l.includes("0 tusdm")
+    );
+  }
+
+  async function requestSolverFill(): Promise<void> {
+    try {
+      const res = await fetch("/api/solver/fill", { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; log?: string };
+      const log = data.log ?? res.statusText;
+      if (!res.ok || !data.ok) {
+        console.warn("[solver fill]", log);
+        if (logLooksLikeEmptyMarket(log)) {
+          setMarketNeedsFunds(true);
+          pushToast({
+            kind: "error",
+            title: "Swap waiting — market has 0 tUSDM",
+            body: "Your ADA order is on-chain. Fund the market wallet, then it fills automatically.",
+          });
+        }
+      } else {
+        setMarketNeedsFunds(false);
+      }
+    } catch (err) {
+      console.warn("[solver fill]", err);
+    }
+  }
+
+  async function openTusdmFaucet(
+    target: "wallet" | "market" | string = "wallet",
+  ) {
+    const addr =
+      target === "market"
+        ? solverAddress
+        : target === "wallet"
+          ? session?.everydayAddress
+          : target;
+    if (addr) {
+      try {
+        await navigator.clipboard.writeText(addr);
+        pushToast({
+          kind: "ok",
+          title: "Address copied",
+          body:
+            target === "market"
+              ? "Paste the market wallet on tusdm.moneta.global so swaps can fill."
+              : "Paste it at tusdm.moneta.global to claim tUSDM.",
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    window.open(PREPROD_MARKET_FAUCET_URL, "_blank", "noopener,noreferrer");
+  }
+
+  const swapDisplay = useMemo(() => {
+    const adaNum = Number.parseFloat(swapOfferAda.trim() || "0");
+    const adaOk = Number.isFinite(adaNum) && adaNum > 0;
+    const payUsd =
+      adaOk && adaUsd != null ? adaNum * adaUsd : null;
+    const route = swapQuote?.best ?? null;
+    const outHuman =
+      route && swapTokenOut
+        ? formatDexAmount(route.amountOut, swapTokenOut.decimals)
+        : null;
+    const outNum =
+      route && swapTokenOut
+        ? Number(route.amountOut) / 10 ** swapTokenOut.decimals
+        : null;
+    const perAda =
+      adaOk && outNum != null && adaNum > 0 ? outNum / adaNum : null;
+    const outUsd =
+      outNum != null &&
+      swapTokenOut &&
+      isLikelyUsdStable(swapTokenOut.ticker)
+        ? outNum
+        : null;
+    const rateToken =
+      perAda != null && swapTokenOut
+        ? `1 ADA → ~${perAda.toFixed(perAda >= 1 ? 2 : 4)} ${swapTokenOut.ticker}`
+        : null;
+    const rateUsd =
+      adaUsd != null ? `ADA $${adaUsd.toFixed(adaUsd >= 1 ? 2 : 4)}` : null;
+    return {
+      payUsd,
+      outHuman,
+      outUsd,
+      perAda,
+      rateToken,
+      rateUsd,
+      minHuman:
+        route && swapTokenOut
+          ? formatDexAmount(route.minAmountOut, swapTokenOut.decimals)
+          : null,
+      impactPct: route ? route.priceImpactBps / 100 : null,
+    };
+  }, [swapOfferAda, adaUsd, swapQuote, swapTokenOut]);
+
+  useEffect(() => {
+    if (everydayLovelace === null || stakeAmountTouched) return;
+    const reserve = 3_000_000n;
+    const max = everydayLovelace > reserve ? everydayLovelace - reserve : 0n;
+    setStakeAmountAda(max > 0n ? (Number(max) / 1e6).toFixed(2) : "0");
+  }, [everydayLovelace, stakeAmountTouched]);
+
+  useEffect(() => {
+    if (walletTab !== "streams") return;
+    setStreamNowMs(Date.now());
+    const id = window.setInterval(() => setStreamNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [walletTab]);
+
+  const myStreamCount = useMemo(() => {
+    if (!session) return 0;
+    const myHashes = new Set<string>([
+      deserializeAddress(session.everydayAddress).pubKeyHash,
+      session.accounts.pqScriptHash,
+    ]);
+    return allStreams.filter(
+      (s) =>
+        myHashes.has(s.datum.beneficiary.hash) ||
+        myHashes.has(s.datum.locker.hash),
+    ).length;
+  }, [allStreams, session]);
+
+  const streamAssetOptions = useMemo(() => {
+    const sourceAssets =
+      streamFrom === "protected" && protectedBalance
+        ? protectedBalance.assets
+        : everydayAssets;
+    const held = formatNativeTokens(sourceAssets);
+    const known = PREPROD_STABLECOINS.map((s) => ({
+      unit: s.policyId + s.assetNameHex,
+      name: s.ticker,
+      policyId: s.policyId,
+      qty: held.find((h) => h.unit === s.policyId + s.assetNameHex)?.qty ?? 0n,
+    }));
+    const extras = held.filter(
+      (h) => !PREPROD_STABLECOINS.some((s) => s.policyId + s.assetNameHex === h.unit),
+    );
+    return [...known, ...extras];
+  }, [streamFrom, protectedBalance, everydayAssets]);
+
   const refreshBalances = useCallback(
     async (
       runDiscovery = false,
+      opts: { light?: boolean } = {},
     ): Promise<{
       everydayLovelace: bigint;
       protectedLovelace: bigint | null;
     } | null> => {
       if (!protocolHandle || !session) return null;
       setRefreshing(true);
-      setError(null);
+      if (!opts.light) setError(null);
       try {
         await protocolHandle.everydayWallet.init();
 
@@ -502,67 +1324,74 @@ export function App() {
           setProtectedBalance(null);
         }
 
-        // Sync open swap orders belonging to this wallet (Everyday or Protected)
-        try {
-          const everydayPkh = deserializeAddress(session.everydayAddress)
-            .pubKeyHash;
-          const pqHash = session.accounts.pqScriptHash;
-          const onChainOrders =
-            await protocolHandle.cetone.listOpenSwapOrders();
-          const mine = onChainOrders.filter(
-            (o) =>
-              o.datum.owner.hash === everydayPkh ||
-              o.datum.owner.hash === pqHash,
-          );
-          const openByRef = new Map<string, SwapOrderUtxo>();
-          for (const o of mine) {
-            openByRef.set(`${o.utxo.input.txHash}#${o.utxo.input.outputIndex}`, o);
+        // Heavy order/stream sync only on full refresh (not post-tx polling)
+        if (!opts.light) {
+          try {
+            const everydayPkh = deserializeAddress(session.everydayAddress)
+              .pubKeyHash;
+            const pqHash = session.accounts.pqScriptHash;
+            const onChainOrders =
+              await protocolHandle.cetone.listOpenSwapOrders();
+            const mine = onChainOrders.filter(
+              (o) =>
+                o.datum.owner.hash === everydayPkh ||
+                o.datum.owner.hash === pqHash,
+            );
+            const openByRef = new Map<string, SwapOrderUtxo>();
+            for (const o of mine) {
+              openByRef.set(
+                `${o.utxo.input.txHash}#${o.utxo.input.outputIndex}`,
+                o,
+              );
+            }
+
+            setTrackedOrders((prev) => {
+              const next: Record<string, TrackedOrder> = {};
+              for (const [ref, entry] of Object.entries(prev)) {
+                const live = openByRef.get(ref);
+                if (live) {
+                  next[ref] = { ...entry, status: "open", openOrder: live };
+                } else if (entry.status === "cancelled") {
+                  next[ref] = { ...entry, openOrder: undefined };
+                } else {
+                  next[ref] = {
+                    ...entry,
+                    status: "filled",
+                    openOrder: undefined,
+                  };
+                }
+              }
+              for (const [ref, live] of openByRef.entries()) {
+                if (!next[ref]) {
+                  next[ref] = {
+                    ref,
+                    txHash: live.utxo.input.txHash,
+                    from:
+                      live.datum.owner.kind === "script"
+                        ? "protected"
+                        : "everyday",
+                    offeredLovelace: live.datum.offeredLovelace,
+                    wantedPolicy: live.datum.wantedPolicy,
+                    wantedNameHex: live.datum.wantedNameHex,
+                    minAmount: live.datum.minAmount,
+                    deadline: live.datum.deadline,
+                    status: "open",
+                    openOrder: live,
+                  };
+                }
+              }
+              return next;
+            });
+          } catch {
+            // Ignore transient order query errors so balance sync still succeeds
           }
 
-          setTrackedOrders((prev) => {
-            const next: Record<string, TrackedOrder> = {};
-            for (const [ref, entry] of Object.entries(prev)) {
-              const live = openByRef.get(ref);
-              if (live) {
-                next[ref] = { ...entry, status: "open", openOrder: live };
-              } else if (entry.status === "cancelled") {
-                next[ref] = { ...entry, openOrder: undefined };
-              } else {
-                // No longer open on-chain and not cancelled by user -> filled
-                next[ref] = { ...entry, status: "filled", openOrder: undefined };
-              }
-            }
-            for (const [ref, live] of openByRef.entries()) {
-              if (!next[ref]) {
-                next[ref] = {
-                  ref,
-                  txHash: live.utxo.input.txHash,
-                  from:
-                    live.datum.owner.kind === "script"
-                      ? "protected"
-                      : "everyday",
-                  offeredLovelace: live.datum.offeredLovelace,
-                  wantedPolicy: live.datum.wantedPolicy,
-                  wantedNameHex: live.datum.wantedNameHex,
-                  minAmount: live.datum.minAmount,
-                  deadline: live.datum.deadline,
-                  status: "open",
-                  openOrder: live,
-                };
-              }
-            }
-            return next;
-          });
-        } catch {
-          // Ignore transient order query errors so balance sync still succeeds
-        }
-
-        // Sync open linear vesting streams
-        try {
-          const streams = await protocolHandle.cetone.listStreams();
-          setAllStreams(streams);
-        } catch {
-          // Ignore transient vesting query errors
+          try {
+            const streams = await protocolHandle.cetone.listStreams();
+            setAllStreams(streams);
+          } catch {
+            // Ignore transient vesting query errors
+          }
         }
 
         return {
@@ -573,9 +1402,9 @@ export function App() {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("403") || msg.toLowerCase().includes("invalid project")) {
           setError(
-            "Blockfrost rejected this API key. Make sure it is a valid Cardano Preprod project ID.",
+            "Preprod connection rejected. Check VITE_BLOCKFROST_PROJECT_ID in .env.local.",
           );
-        } else {
+        } else if (!opts.light) {
           setError(`Failed to sync with Cardano Preprod: ${msg}`);
         }
         return null;
@@ -586,11 +1415,85 @@ export function App() {
     [protocolHandle, session, seedUtxo],
   );
 
+  const syncBalancesAfterTx = useCallback(
+    async (before: {
+      everyday: bigint | null;
+      protected: bigint | null;
+    }) => {
+      for (const waitMs of [400, 1500, 3000, 5000]) {
+        await sleep(waitMs);
+        const latest = await refreshBalances(false, { light: true });
+        if (!latest) continue;
+        const everydayChanged =
+          before.everyday === null ||
+          latest.everydayLovelace !== before.everyday;
+        const protectedChanged =
+          before.protected === null ||
+          latest.protectedLovelace === null ||
+          latest.protectedLovelace !== before.protected;
+        if (everydayChanged || protectedChanged) {
+          void refreshBalances(false);
+          return;
+        }
+      }
+      void refreshBalances(true);
+    },
+    [refreshBalances],
+  );
+
+  async function linkChromeExtension(): Promise<void> {
+    if (!session) {
+      setExtensionSyncNote("Unlock the website wallet first.");
+      return;
+    }
+    setExtensionSyncNote("Linking Chrome extension...");
+    const res = await pushSessionToExtension(
+      [...session.accounts.everydayWords],
+      session.everydayAddress,
+      session.credentialId,
+      {
+        publicKeyHex: session.accounts.pqKeyPair.publicKeyHex,
+        secretKeyHex: session.accounts.pqKeyPair.secretKeyHex,
+      },
+      seedUtxo,
+    );
+    setExtensionSyncNote(
+      res.ok
+        ? "Chrome extension unlocked with this Spending account."
+        : res.error ??
+            "Extension did not respond. Reload the Cetone extension and keep this tab on localhost.",
+    );
+    if (res.ok) extensionLinkedAddr.current = session.everydayAddress;
+  }
+
+  // Push passkey session (and Protected seed when known) into the Chrome extension.
+  useEffect(() => {
+    if (screen !== "wallet" || !session || extensionAuth) return;
+    void linkChromeExtension();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- link when wallet or Protected seed updates
+  }, [screen, session?.everydayAddress, seedUtxo, extensionAuth]);
+
   // Auto-sync balances & discover Protected wallet when entering the wallet screen
   useEffect(() => {
     if (screen === "wallet" && protocolHandle) {
       refreshBalances(true);
     }
+  }, [screen, protocolHandle, refreshBalances]);
+
+  // Re-sync after tab focus / Vite HMR — in-memory UI can show a stale 0 briefly
+  useEffect(() => {
+    if (screen !== "wallet" || !protocolHandle) return;
+    const resync = () => {
+      if (document.visibilityState === "visible") {
+        void refreshBalances(false, { light: true });
+      }
+    };
+    window.addEventListener("focus", resync);
+    document.addEventListener("visibilitychange", resync);
+    return () => {
+      window.removeEventListener("focus", resync);
+      document.removeEventListener("visibilitychange", resync);
+    };
   }, [screen, protocolHandle, refreshBalances]);
 
   async function openSessionFromSecret(
@@ -613,6 +1516,10 @@ export function App() {
         [...accounts.everydayWords],
         everydayAddress,
         credentialId,
+        {
+          publicKeyHex: accounts.pqKeyPair.publicKeyHex,
+          secretKeyHex: accounts.pqKeyPair.secretKeyHex,
+        },
       );
       if (!bridge.ok) {
         accounts.wipe();
@@ -624,7 +1531,8 @@ export function App() {
       setEverydayLovelace(null);
       setProtectedBalance(null);
       setModal(null);
-      setLastTx(null);
+      setActivity([]);
+      setToasts([]);
       setCommandInput("");
       setCommandNotice(null);
       // Wipe after bridging — extension holds the live CIP-30 session.
@@ -644,7 +1552,8 @@ export function App() {
     setEverydayLovelace(null);
     setProtectedBalance(null);
     setModal(null);
-    setLastTx(null);
+    setActivity([]);
+    setToasts([]);
     setCommandInput("");
     setCommandNotice(null);
     setSession((prev) => {
@@ -732,6 +1641,11 @@ export function App() {
         const bridge = await pushSessionToExtension(
           [...accounts.everydayWords],
           everydayAddress,
+          undefined,
+          {
+            publicKeyHex: accounts.pqKeyPair.publicKeyHex,
+            secretKeyHex: accounts.pqKeyPair.secretKeyHex,
+          },
         );
         if (!bridge.ok) {
           accounts.wipe();
@@ -752,7 +1666,8 @@ export function App() {
       setEverydayLovelace(null);
       setProtectedBalance(null);
       setModal(null);
-      setLastTx(null);
+      setActivity([]);
+      setToasts([]);
       setSession((prev) => {
         prev?.accounts.wipe();
         return {
@@ -830,13 +1745,20 @@ export function App() {
       const res = await prepared.execute((step) => setSigningProgress(step));
       setSeedUtxo(res.seedUtxo);
       setPqRegistered(true);
-      setLastTx({
-        label: "Protected wallet created",
+      recordActivity({
+        kind: "setup",
+        title: "Protected wallet created",
+        subtitle: "Vault NFT minted · Spending funded deposit",
         txHash: res.mintTxHash,
       });
-      await refreshBalances(false);
+      setSigningProgress(null);
+      void syncBalancesAfterTx({
+        everyday: everydayLovelace,
+        protected: protectedBalance?.totalLovelace ?? null,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setSigningProgress(null);
     } finally {
       setSigningProgress(null);
     }
@@ -938,8 +1860,7 @@ export function App() {
     pushChat("user", spoken);
     setCommandInput("");
 
-    let parsed;
-    let source: "llm" | "strict" = "strict";
+    let parsed: ParsedCommand;
     try {
       const llmConfig = llmApiKey.trim()
         ? {
@@ -948,21 +1869,17 @@ export function App() {
             model: llmModel.trim() || undefined,
           }
         : null;
-      setBusy(
-        llmConfig
-          ? "Understanding intent…"
-          : "Reading command…",
-      );
+      setBusy(llmConfig ? "Thinking…" : "Reading command…");
       const res = await parseCommandWithOptionalLlm(spoken, llmConfig);
-      parsed = res.command;
-      source = res.source;
-      if (source === "llm") {
-        pushChat("assistant", "Got it. Opening confirmation for you to review.");
+      if (res.outcome === "reply") {
+        pushChat("assistant", res.message);
+        setBusy(null);
+        return;
       }
+      parsed = res.command;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
-      pushChat("assistant", msg);
+      pushChat("assistant", msg, { tone: "error" });
       setBusy(null);
       return;
     } finally {
@@ -972,33 +1889,45 @@ export function App() {
     if (parsed.kind === "balance") {
       if (!protocolHandle) {
         const msg =
-          "Connect a Blockfrost Preprod key first, then ask for balance again.";
+          "Preprod is offline. Restart the app with VITE_BLOCKFROST_PROJECT_ID set.";
         setCommandNotice(msg);
-        pushChat("assistant", msg);
+        pushChat("assistant", msg, { tone: "error" });
         return;
       }
       const latest = await refreshBalances(true);
       if (latest) {
-        const msg = `Everyday ${formatAda(latest.everydayLovelace)} · Protected ${
-          latest.protectedLovelace !== null
-            ? formatAda(latest.protectedLovelace)
-            : "not set up"
-        }`;
-        setCommandNotice(msg);
-        pushChat("assistant", msg);
+        pushChat("assistant", "Balances", {
+          tone: "info",
+          rows: [
+            {
+              label: "Spending",
+              value: formatAda(latest.everydayLovelace),
+            },
+            {
+              label: "Protected",
+              value:
+                latest.protectedLovelace !== null
+                  ? formatAda(latest.protectedLovelace)
+                  : "Not set up",
+            },
+          ],
+        });
       }
       return;
     }
 
     if (!protocolHandle) {
       const msg =
-        "Connect a Blockfrost Preprod API key before preparing a transaction.";
-      setError(msg);
-      pushChat("assistant", msg);
+        "Preprod is offline. Restart the app with VITE_BLOCKFROST_PROJECT_ID set.";
+      pushChat("assistant", msg, { tone: "error" });
       return;
     }
 
-    setBusy("Preparing transaction for confirmation...");
+    setBusy(
+      parsed.kind === "swap"
+        ? "Quoting best route…"
+        : "Preparing confirmation…",
+    );
     try {
       await protocolHandle.everydayWallet.init();
 
@@ -1016,51 +1945,106 @@ export function App() {
             : await protocolHandle.cetone.prepareMoveToEveryday(
                 parsed.lovelace,
               );
+        const toLabel =
+          parsed.target === "protected" ? "Protected" : "Spending";
+        const fromLabel =
+          parsed.target === "protected" ? "Spending" : "Protected";
+        pushChat("assistant", `Move ${parsed.amountAda} ADA`, {
+          tone: "intent",
+          rows: [
+            { label: "From", value: fromLabel },
+            { label: "To", value: toLabel },
+            { label: "Amount", value: formatAda(prepared.amountLovelace) },
+            { label: "Fee", value: formatAda(prepared.feeLovelace) },
+          ],
+        });
         setModal({ kind: "confirm-transfer", prepared });
         return;
       }
 
       if (parsed.kind === "swap") {
-        const sourceBalance: BalanceChoice =
-          commandSendFrom === "protected" && protectedAddress
-            ? "protected"
-            : commandSendFrom;
-        if (sourceBalance === "protected" && !protectedAddress) {
+        if (!session || !blockfrostKey) {
           throw new Error(
-            'Protected is not set up yet. Switch "Send from" to Everyday (not quantum-safe) or set up Protected first.',
+            "Preprod is offline. Restart the app with VITE_BLOCKFROST_PROJECT_ID set.",
           );
         }
-        const tokenUpper = parsed.token.toUpperCase();
-        const policy =
-          tokenUpper === DEFAULT_DEMO_TOKEN_NAME
-            ? DEFAULT_DEMO_TOKEN_POLICY
-            : swapPolicyId.trim().toLowerCase();
-        if (!/^[0-9a-f]{56}$/.test(policy)) {
-          throw new Error(
-            `Unknown token "${parsed.token}". Enter its 56-char hex policy ID in the Swap form first, or use ${DEFAULT_DEMO_TOKEN_NAME}.`,
-          );
+        // DEX v1 is Spending-only — ignore Pay-from Protected.
+        setCommandSendFrom("everyday");
+        if (parsed.lovelace < 2_000_000n) {
+          throw new Error("Swap at least 2 ADA so the order covers min-UTxO.");
         }
-        const wantedNameHex = stringToHex(parsed.token);
-        const deadlineMs = Date.now() + 30 * 60_000;
-        const { prepared } = await protocolHandle.cetone.prepareCreateOrder({
-          from: sourceBalance,
-          offeredLovelace: parsed.lovelace,
-          wantedPolicy: policy,
-          wantedNameHex,
-          minAmount: parsed.minAmount,
-          deadlineMs,
+        // Prefer the unit that actually has a Minswap V2 ADA pool (live inventory).
+        const dexToken = await resolveDexTokenByTicker({
+          blockfrost: blockfrostKey,
+          ticker: parsed.token,
         });
+        const wanted = dexToken
+          ? {
+              policyId: dexToken.policyId,
+              assetNameHex: dexToken.assetNameHex,
+              ticker: dexToken.ticker,
+              decimals: dexToken.decimals,
+            }
+          : resolveWantedToken(parsed.token, PREPROD_MARKET_POLICY_ID);
+        const tokenOutUnit = wanted.policyId + wanted.assetNameHex;
+        if (!dexToken) {
+          throw new Error(
+            `No Preprod Minswap V2 pool for ${wanted.ticker}. Open Swap and pick a listed token (USDCx works).`,
+          );
+        }
+        const { prepared, route } = await prepareDexSwap({
+          blockfrostProjectId: blockfrostKey,
+          everydayWords: session.accounts.everydayWords,
+          sender: session.everydayAddress,
+          tokenIn: DEX_ADA_UNIT,
+          tokenOut: tokenOutUnit,
+          amountIn: parsed.lovelace,
+          slippageBps: 100,
+          preferredDex: "auto",
+        });
+        const outLabel = formatDexAmount(
+          route.minAmountOut,
+          wanted.decimals,
+        );
+        const expectLabel = formatDexAmount(
+          route.amountOut,
+          wanted.decimals,
+        );
+        pushChat(
+          "assistant",
+          `Swap ${parsed.amountAda} ADA → ${wanted.ticker}`,
+          {
+            tone: "intent",
+            rows: [
+              { label: "You pay", value: formatAda(parsed.lovelace) },
+              {
+                label: "Receive ~",
+                value: `${outLabel} ${wanted.ticker}`,
+              },
+              {
+                label: "Expected",
+                value: `~${expectLabel} ${wanted.ticker}`,
+              },
+              { label: "Venue", value: route.venueLabel },
+              { label: "Fee", value: formatAda(prepared.feeLovelace) },
+            ],
+          },
+        );
         setModal({
           kind: "confirm-transfer",
           prepared,
           orderAction: {
-            kind: "create-order",
-            from: sourceBalance,
+            kind: "create-dex-swap",
+            from: "everyday",
             offeredLovelace: parsed.lovelace,
-            wantedPolicy: policy,
-            wantedNameHex,
-            minAmount: parsed.minAmount,
-            deadline: deadlineMs,
+            wantedPolicy: wanted.policyId,
+            wantedNameHex: wanted.assetNameHex,
+            wantedTicker: wanted.ticker,
+            wantedDecimals: wanted.decimals,
+            minAmount: route.minAmountOut,
+            expectedOut: route.amountOut,
+            venue: route.venue,
+            venueLabel: route.venueLabel,
           },
         });
         return;
@@ -1090,9 +2074,22 @@ export function App() {
         const qrDataUrl = await QRCode.toDataURL(url, { width: 200, margin: 1 });
         setActiveRequestLink({ req, url, qrDataUrl });
         setCreatedRequests((prev) => [
-          { req, url, target, status: { status: "pending" } },
+          { req, url, qrDataUrl, target, status: { status: "pending" } },
           ...prev,
         ]);
+        pushChat("assistant", `Request ${parsed.amountAda} ADA`, {
+          tone: "intent",
+          rows: [
+            {
+              label: "To",
+              value: target === "protected" ? "Protected" : "Spending",
+            },
+            { label: "Amount", value: formatAda(parsed.lovelace) },
+            ...(parsed.note
+              ? [{ label: "Note", value: parsed.note }]
+              : []),
+          ],
+        });
         setRequestModalOpen({ target, recipient });
         setReqAmountInput(parsed.amountAda);
         setReqAssetInput("lovelace");
@@ -1120,7 +2117,7 @@ export function App() {
             : commandSendFrom;
         if (sourceBalance === "protected" && !protectedAddress) {
           throw new Error(
-            'Protected is not set up yet. Switch "Send from" to Everyday or set up Protected first.',
+            'Protected is not set up yet. Switch "Send from" to Spending or set up Protected first.',
           );
         }
         const startTimeMs = Date.now() + 60_000;
@@ -1132,6 +2129,28 @@ export function App() {
           startTimeMs,
           endTimeMs,
         });
+        pushChat(
+          "assistant",
+          `Stream ${parsed.amountAda} ADA · ${parsed.durationLabel}`,
+          {
+            tone: "intent",
+            rows: [
+              {
+                label: "From",
+                value:
+                  sourceBalance === "protected" ? "Protected" : "Spending",
+              },
+              {
+                label: "To",
+                value:
+                  resolvedHandle ??
+                  shortAddr(destAddress, 12, 10),
+              },
+              { label: "Amount", value: formatAda(prepared.amountLovelace) },
+              { label: "Fee", value: formatAda(prepared.feeLovelace) },
+            ],
+          },
+        );
         setModal({ kind: "confirm-transfer", prepared, resolvedHandle });
         return;
       }
@@ -1160,7 +2179,7 @@ export function App() {
 
       if (sourceBalance === "protected" && !protectedAddress) {
         throw new Error(
-          'Protected is not set up yet. Switch "Send from" to Everyday (not quantum-safe) or set up Protected first.',
+          'Protected is not set up yet. Switch "Send from" to Spending or set up Protected first.',
         );
       }
 
@@ -1177,9 +2196,25 @@ export function App() {
               "Send",
             );
 
+      pushChat("assistant", `Send ${parsed.amountAda} ADA`, {
+        tone: "intent",
+        rows: [
+          {
+            label: "From",
+            value: sourceBalance === "protected" ? "Protected" : "Spending",
+          },
+          {
+            label: "To",
+            value: resolvedHandle ?? shortAddr(destAddress, 12, 10),
+          },
+          { label: "Amount", value: formatAda(prepared.amountLovelace) },
+          { label: "Fee", value: formatAda(prepared.feeLovelace) },
+        ],
+      });
       setModal({ kind: "confirm-transfer", prepared, resolvedHandle });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      pushChat("assistant", msg, { tone: "error" });
     } finally {
       setBusy(null);
     }
@@ -1187,61 +2222,48 @@ export function App() {
 
   async function handlePrepareSwapOrder(e: FormEvent) {
     e.preventDefault();
-    if (!protocolHandle) return;
+    if (!protocolHandle || !session || !blockfrostKey) return;
     setError(null);
-    setBusy("Building swap order & calculating exact network fee...");
+    // DEX v1 always spends Everyday — ignore any stale Pay-from state.
+    setSwapFrom("everyday");
+    if (!swapTokenOut) {
+      setError("Pick a token to receive from Preprod Minswap pools.");
+      return;
+    }
+    setBusy("Building Minswap order & calculating exact network fee...");
     try {
       await protocolHandle.everydayWallet.init();
       const offeredLovelace = parseAdaToLovelace(swapOfferAda);
-      const policy = swapPolicyId.trim().toLowerCase();
-      if (!/^[0-9a-f]{56}$/.test(policy)) {
-        throw new Error("Wanted token policy ID must be 56 hex characters.");
+      if (offeredLovelace < 2_000_000n) {
+        throw new Error("Swap at least 2 ADA so the order covers min-UTxO.");
       }
-      const assetNameText = swapAssetName.trim();
-      const wantedNameHex = /^[0-9a-fA-F]+$/.test(assetNameText) &&
-        assetNameText.length % 2 === 0 &&
-        assetNameText.length > 16
-        ? assetNameText.toLowerCase()
-        : stringToHex(assetNameText);
-
-      const minAmount = BigInt(swapMinReceived.trim());
-      if (minAmount <= 0n) {
-        throw new Error("Minimum received must be a positive integer.");
-      }
-      const expiryMinutes = Number(swapExpiryMins.trim());
-      if (!Number.isFinite(expiryMinutes) || expiryMinutes < 2) {
-        throw new Error("Expiry must be at least 2 minutes.");
-      }
-      const deadlineMs = Date.now() + Math.floor(expiryMinutes * 60_000);
-
-      const source: BalanceChoice =
-        swapFrom === "protected" && protectedAddress ? "protected" : "everyday";
-      if (swapFrom === "protected" && !protectedAddress) {
-        throw new Error(
-          'Protected is not set up yet. Switch Swap source to Everyday or click "Set up Protected".',
-        );
-      }
-
-      const { prepared } = await protocolHandle.cetone.prepareCreateOrder({
-        from: source,
-        offeredLovelace,
-        wantedPolicy: policy,
-        wantedNameHex,
-        minAmount,
-        deadlineMs,
+      const { prepared, route } = await prepareDexSwap({
+        blockfrostProjectId: blockfrostKey,
+        everydayWords: session.accounts.everydayWords,
+        sender: session.everydayAddress,
+        tokenIn: DEX_ADA_UNIT,
+        tokenOut: swapTokenOut.unit,
+        amountIn: offeredLovelace,
+        slippageBps: 100,
+        preferredDex: swapPreferredDex,
+        quote: swapQuote ?? undefined,
       });
 
       setModal({
         kind: "confirm-transfer",
         prepared,
         orderAction: {
-          kind: "create-order",
-          from: source,
+          kind: "create-dex-swap",
+          from: "everyday",
           offeredLovelace,
-          wantedPolicy: policy,
-          wantedNameHex,
-          minAmount,
-          deadline: deadlineMs,
+          wantedPolicy: swapTokenOut.policyId,
+          wantedNameHex: swapTokenOut.assetNameHex,
+          wantedTicker: swapTokenOut.ticker,
+          wantedDecimals: swapTokenOut.decimals,
+          minAmount: route.minAmountOut,
+          expectedOut: route.amountOut,
+          venue: route.venue,
+          venueLabel: route.venueLabel,
         },
       });
     } catch (err) {
@@ -1258,11 +2280,19 @@ export function App() {
     setBusy("Building stream & calculating exact network fee...");
     try {
       await protocolHandle.everydayWallet.init();
-      const totalLovelace = parseAdaToLovelace(streamAmountAda);
       const startTimeMs = Date.parse(streamStart);
       const endTimeMs = Date.parse(streamEnd);
       if (!Number.isFinite(startTimeMs) || !Number.isFinite(endTimeMs)) {
         throw new Error("Enter valid start and end dates.");
+      }
+      let recoveryTimeMs: number | undefined;
+      const recoveryTrim = streamRecoveryDays.trim();
+      if (recoveryTrim) {
+        const days = Number(recoveryTrim);
+        if (!Number.isFinite(days) || days < 0) {
+          throw new Error("Recovery days must be a non-negative number.");
+        }
+        recoveryTimeMs = endTimeMs + Math.floor(days * 86_400_000);
       }
       const rawRecip = streamRecipient.trim();
       let beneficiary:
@@ -1288,12 +2318,39 @@ export function App() {
       }
       const source: BalanceChoice =
         streamFrom === "protected" && protectedAddress ? "protected" : "everyday";
+      let totalLovelace = 0n;
+      let token:
+        | { policyId: string; assetNameHex: string; total: bigint }
+        | undefined;
+      if (streamAssetUnit === "lovelace") {
+        totalLovelace = parseAdaToLovelace(streamAmount);
+      } else {
+        const policyId = streamAssetUnit.slice(0, 56);
+        const assetNameHex = streamAssetUnit.slice(56);
+        const known = PREPROD_STABLECOINS.find(
+          (s) => s.policyId === policyId && s.assetNameHex === assetNameHex,
+        );
+        const total = known
+          ? parseStableToBaseUnits(streamAmount, known.decimals)
+          : (() => {
+              const trimmed = streamAmount.trim();
+              if (!/^[1-9][0-9]*$/.test(trimmed)) {
+                throw new Error(
+                  "Token amount must be a positive whole integer (base units).",
+                );
+              }
+              return BigInt(trimmed);
+            })();
+        token = { policyId, assetNameHex, total };
+      }
       const { prepared } = await protocolHandle.cetone.prepareCreateStream({
         from: source,
         beneficiary,
         totalLovelace,
+        token,
         startTimeMs,
         endTimeMs,
+        recoveryTimeMs,
       });
       setModal({ kind: "confirm-transfer", prepared, resolvedHandle });
     } catch (err) {
@@ -1362,9 +2419,20 @@ export function App() {
       const qrDataUrl = await QRCode.toDataURL(url, { width: 200, margin: 1 });
       setActiveRequestLink({ req, url, qrDataUrl });
       setCreatedRequests((prev) => [
-        { req, url, target: requestModalOpen.target, status: { status: "pending" } },
+        {
+          req,
+          url,
+          qrDataUrl,
+          target: requestModalOpen.target,
+          status: { status: "pending" },
+        },
         ...prev,
       ]);
+      pushToast({
+        kind: "ok",
+        title: "Payment request created",
+        body: `${formatAda(baseAmount)} → ${requestModalOpen.target === "protected" ? "Protected" : "Spending"}`,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -1372,14 +2440,17 @@ export function App() {
 
   async function handleCheckPaymentRequest(ref: string) {
     if (!blockfrostKey) {
-      setError("Enter a Blockfrost Preprod Project ID to check payment status.");
+      setError("Preprod is offline. Restart the app with VITE_BLOCKFROST_PROJECT_ID set.");
       return;
     }
     const targetItem = createdRequests.find((r) => r.req.ref === ref);
     if (!targetItem) return;
-    if (targetItem.status.status === "paid") return;
+    if (targetItem.status.status === "paid") {
+      pushToast({ kind: "ok", title: "Already paid", body: shortAddr(ref, 10, 6) });
+      return;
+    }
     setError(null);
-    setBusy("Checking Cardano Preprod for CIP-20 payment reference...");
+    setCheckingPayRef(ref);
     try {
       const status = await watchPaymentRequestOnBlockfrost(
         blockfrostKey,
@@ -1390,10 +2461,26 @@ export function App() {
       setCreatedRequests((prev) =>
         prev.map((item) => (item.req.ref === ref ? { ...item, status } : item)),
       );
+      if (status.status === "paid") {
+        pushToast({
+          kind: "ok",
+          title: "Payment received",
+          body: status.txHash ? shortAddr(status.txHash, 10, 8) : "Marked paid on Preprod",
+          href: status.txHash
+            ? `https://preprod.cardanoscan.io/transaction/${status.txHash}`
+            : undefined,
+        });
+      } else {
+        pushToast({
+          kind: "ok",
+          title: "Still pending",
+          body: "No matching CIP-20 payment found yet.",
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      setCheckingPayRef(null);
     }
   }
 
@@ -1465,21 +2552,60 @@ export function App() {
     }
   }, [walletTab, refreshEverydayStakeInfo]);
 
-  async function handlePrepareDelegate(poolInput: string) {
+  async function handlePrepareDelegate(
+    poolInput: string,
+    opts: { skipAmountSplit?: boolean } = {},
+  ) {
     if (!protocolHandle || !blockfrostKey) {
-      setError("Connect a Blockfrost Preprod key first.");
+      setError(
+        "Preprod is offline. Restart the app with VITE_BLOCKFROST_PROJECT_ID set.",
+      );
       return;
     }
     setError(null);
-    setBusy("Building Everyday delegation transaction & calculating deposit + fee...");
+    setBusy("Building Spending delegation transaction & calculating deposit + fee...");
     try {
       await protocolHandle.everydayWallet.init();
       const rewardAddresses =
         await protocolHandle.everydayWallet.getRewardAddresses();
       const rewardAddress = rewardAddresses[0];
       if (!rewardAddress) {
-        throw new Error("Everyday wallet has no stake address.");
+        throw new Error("Spending wallet has no stake address.");
       }
+
+      if (!opts.skipAmountSplit && everydayLovelace !== null) {
+        const stakeLov = parseAdaToLovelace(
+          stakeAmountAda.trim() || "0",
+        );
+        const reserve = 3_000_000n;
+        const maxStake =
+          everydayLovelace > reserve ? everydayLovelace - reserve : 0n;
+        if (stakeLov <= 0n) {
+          throw new Error("Enter how much Spending ADA you want to stake.");
+        }
+        if (stakeLov > maxStake) {
+          throw new Error(
+            `Max you can stake right now is ${formatAda(maxStake)} (keeps ~3 ADA for fees / deposit).`,
+          );
+        }
+        const leftover = everydayLovelace - stakeLov;
+        if (leftover >= 2_000_000n) {
+          if (!protectedAddress) {
+            throw new Error(
+              "To stake only part of your ADA, set up Protected first — leftover Spending ADA is moved there, then we delegate.",
+            );
+          }
+          setPendingDelegateAfterMove(poolInput.trim());
+          setAmountInput((Number(leftover) / 1e6).toFixed(6).replace(/\.?0+$/, ""));
+          setSelectedAssetUnit("lovelace");
+          setBusy("Moving leftover ADA to Protected before staking...");
+          const preparedMove =
+            await protocolHandle.cetone.prepareMoveToProtected(leftover);
+          setModal({ kind: "confirm-transfer", prepared: preparedMove });
+          return;
+        }
+      }
+
       const current = await getEverydayStakeInfo(
         blockfrostKey,
         rewardAddress,
@@ -1494,6 +2620,7 @@ export function App() {
       );
       setPendingStakeAction(prepared);
     } catch (err) {
+      setPendingDelegateAfterMove(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
@@ -1503,7 +2630,7 @@ export function App() {
   async function handlePrepareWithdrawRewards() {
     if (!protocolHandle || !blockfrostKey || !stakeInfo) return;
     setError(null);
-    setBusy("Building Everyday reward withdrawal & calculating fee...");
+    setBusy("Building Spending reward withdrawal & calculating fee...");
     try {
       const prepared = await prepareWithdrawEverydayRewards(
         protocolHandle.everydayWallet,
@@ -1520,16 +2647,32 @@ export function App() {
 
   async function handleConfirmStakeAction() {
     if (!pendingStakeAction) return;
+    const action = pendingStakeAction;
     setError(null);
-    setSigningProgress("Starting Everyday staking transaction...");
+    setSigningProgress("Starting Spending staking transaction...");
     try {
-      const res = await pendingStakeAction.signAndSubmit((step) =>
+      const res = await action.signAndSubmit((step) =>
         setSigningProgress(step),
       );
       setPendingStakeAction(null);
-      setLastTx({
-        label: pendingStakeAction.actionLabel,
+      recordActivity({
+        kind: "stake",
+        title: action.actionLabel,
+        subtitle: "Spending staking",
+        amount:
+          action.withdrawableLovelace !== undefined
+            ? formatAda(action.withdrawableLovelace)
+            : undefined,
         txHash: res.txHash,
+        meta: [
+          ...(action.poolId
+            ? [{ label: "Pool", value: shortAddr(action.poolId, 10, 8) }]
+            : []),
+          {
+            label: "Fee",
+            value: formatAda(action.feeLovelace),
+          },
+        ],
       });
       await refreshEverydayStakeInfo();
       await refreshBalances(false);
@@ -1549,13 +2692,15 @@ export function App() {
         .filter((l) => l.length > 0 && !l.startsWith("#"));
       if (lines.length === 0) {
         throw new Error(
-          "Paste one or more rows formatted as: addr_test1..., amountADA, startISO, endISO",
+          "Paste one or more rows formatted as: addr_test1..., amount, startISO, endISO",
         );
       }
+      const useToken = streamAssetUnit !== "lovelace";
       const parsed: Array<{
         address: string;
         amountAda: string;
         lovelace: bigint;
+        tokenTotal?: bigint;
         startMs: number;
         endMs: number;
       }> = [];
@@ -1572,7 +2717,6 @@ export function App() {
             `Row ${i + 1}: address must be a Cardano Preprod address (addr_test1...).`,
           );
         }
-        const lovelace = parseAdaToLovelace(amountAda!);
         const startMs = Date.parse(startStr!);
         const endMs = Date.parse(endStr!);
         if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || !(startMs < endMs)) {
@@ -1580,13 +2724,42 @@ export function App() {
             `Row ${i + 1}: invalid schedule — start must be strictly before end.`,
           );
         }
-        parsed.push({
-          address: address!,
-          amountAda: amountAda!,
-          lovelace,
-          startMs,
-          endMs,
-        });
+        if (useToken) {
+          const policyId = streamAssetUnit.slice(0, 56);
+          const assetNameHex = streamAssetUnit.slice(56);
+          const known = PREPROD_STABLECOINS.find(
+            (s) =>
+              s.policyId === policyId && s.assetNameHex === assetNameHex,
+          );
+          const tokenTotal = known
+            ? parseStableToBaseUnits(amountAda!, known.decimals)
+            : (() => {
+                const trimmed = amountAda!.trim();
+                if (!/^[1-9][0-9]*$/.test(trimmed)) {
+                  throw new Error(
+                    `Row ${i + 1}: token amount must be a positive whole integer.`,
+                  );
+                }
+                return BigInt(trimmed);
+              })();
+          parsed.push({
+            address: address!,
+            amountAda: amountAda!,
+            lovelace: 0n,
+            tokenTotal,
+            startMs,
+            endMs,
+          });
+        } else {
+          const lovelace = parseAdaToLovelace(amountAda!);
+          parsed.push({
+            address: address!,
+            amountAda: amountAda!,
+            lovelace,
+            startMs,
+            endMs,
+          });
+        }
       }
       setPayrollRows(parsed);
     } catch (err) {
@@ -1604,10 +2777,26 @@ export function App() {
       await protocolHandle.everydayWallet.init();
       const source: BalanceChoice =
         streamFrom === "protected" && protectedAddress ? "protected" : "everyday";
+      let token:
+        | { policyId: string; assetNameHex: string; total: bigint }
+        | undefined;
+      if (row.tokenTotal !== undefined) {
+        if (streamAssetUnit === "lovelace") {
+          throw new Error(
+            "Select a native token asset before creating token payroll streams.",
+          );
+        }
+        token = {
+          policyId: streamAssetUnit.slice(0, 56),
+          assetNameHex: streamAssetUnit.slice(56),
+          total: row.tokenTotal,
+        };
+      }
       const { prepared } = await protocolHandle.cetone.prepareCreateStream({
         from: source,
         beneficiary: { kind: "address", address: row.address },
         totalLovelace: row.lovelace,
+        token,
         startTimeMs: row.startMs,
         endTimeMs: row.endMs,
       });
@@ -1649,68 +2838,162 @@ export function App() {
     setSigningProgress(
       prepared.kind === "protected"
         ? "Preparing SLH-DSA-SHA2-128s signature..."
-        : "Signing with Everyday key...",
+        : "Signing with Spending key...",
     );
     try {
       const { txHash } = await prepared.signAndSubmit((step) =>
         setSigningProgress(step),
       );
-      setLastTx({
-        label: `${prepared.actionLabel} (${formatAda(prepared.amountLovelace)})`,
-        txHash,
-      });
-
-      if (orderAction?.kind === "create-order") {
+      if (orderAction?.kind === "create-dex-swap") {
+        const outLabel = formatDexAmount(
+          orderAction.minAmount,
+          orderAction.wantedDecimals,
+        );
+        const payLabel = formatAda(orderAction.offeredLovelace);
+        recordActivity({
+          kind: "swap",
+          title: "Swap",
+          subtitle: `${orderAction.venueLabel} · ${SPENDING_LABEL}`,
+          amount: payLabel,
+          secondaryAmount: `~${outLabel} ${orderAction.wantedTicker}`,
+          txHash,
+          meta: [
+            { label: "You paid", value: payLabel },
+            {
+              label: "Receive ~",
+              value: `${outLabel} ${orderAction.wantedTicker}`,
+            },
+            {
+              label: "Expected",
+              value: `~${formatDexAmount(orderAction.expectedOut, orderAction.wantedDecimals)} ${orderAction.wantedTicker}`,
+            },
+            { label: "Venue", value: orderAction.venueLabel },
+          ],
+        });
         const ref = `${txHash}#0`;
         setTrackedOrders((prev) => ({
           ...prev,
           [ref]: {
             ref,
             txHash,
-            from: orderAction.from,
+            from: "everyday",
             offeredLovelace: orderAction.offeredLovelace,
             wantedPolicy: orderAction.wantedPolicy,
             wantedNameHex: orderAction.wantedNameHex,
+            wantedTicker: orderAction.wantedTicker,
+            wantedDecimals: orderAction.wantedDecimals,
             minAmount: orderAction.minAmount,
-            deadline: orderAction.deadline,
-            status: "open",
+            deadline: Date.now() + 10 * 60_000,
+            status: "submitted",
+            venueLabel: orderAction.venueLabel,
           },
         }));
+        pushToast({
+          kind: "progress",
+          title: "Submitted to Minswap",
+          body: "Batcher fills against pool liquidity in about 1–2 minutes.",
+        });
+        void refreshBalances(false);
       } else if (orderAction?.kind === "cancel-order") {
+        const existing = trackedOrders[orderAction.ref];
+        if (existing) {
+          const wanted = swapWantedDisplay(
+            existing.wantedPolicy,
+            existing.wantedNameHex,
+            existing.minAmount,
+          );
+          recordActivity({
+            kind: "cancel",
+            title: "Cancelled swap",
+            subtitle: "Order returned to your wallet",
+            amount: formatAda(existing.offeredLovelace),
+            secondaryAmount: wanted.formatted,
+            txHash,
+            meta: [
+              { label: "Order", value: shortAddr(existing.ref, 10, 8) },
+              { label: "Pair", value: `ADA → ${wanted.ticker}` },
+            ],
+          });
+        } else {
+          recordActivity({
+            kind: "cancel",
+            title: "Cancelled swap",
+            amount: formatAda(prepared.amountLovelace),
+            txHash,
+          });
+        }
         setTrackedOrders((prev) => {
-          const existing = prev[orderAction.ref];
-          if (!existing) return prev;
+          const cur = prev[orderAction.ref];
+          if (!cur) return prev;
           return {
             ...prev,
             [orderAction.ref]: {
-              ...existing,
+              ...cur,
               status: "cancelled",
               openOrder: undefined,
             },
           };
         });
+      } else {
+        const kind = activityKindFromLabel(prepared.actionLabel);
+        const toLabel =
+          protectedAddress && prepared.recipient === protectedAddress
+            ? "Protected"
+            : session?.everydayAddress &&
+                prepared.recipient === session.everydayAddress
+              ? "Spending"
+              : shortAddr(prepared.recipient, 12, 10);
+        const fromLabel =
+          prepared.kind === "protected" ? "Protected" : "Spending";
+        recordActivity({
+          kind,
+          title: prepared.actionLabel,
+          subtitle:
+            prepared.kind === "protected"
+              ? "Signed with SLH-DSA (Protected)"
+              : "Signed with Spending (Ed25519)",
+          amount: formatAda(prepared.amountLovelace),
+          txHash,
+          meta: [
+            { label: "From", value: fromLabel },
+            { label: "To", value: toLabel },
+            { label: "Fee", value: formatAda(prepared.feeLovelace) },
+          ],
+        });
       }
 
       setRecipientInput("");
       setAmountInput("");
-      // Refresh immediately and again shortly after for Blockfrost indexing
-      setTimeout(() => refreshBalances(false), 3000);
+      // Clear progress toast immediately — balance sync runs quietly in background.
+      setSigningProgress(null);
+      setWalletTab("chat");
+      setSideNavOpen(false);
+      const continueStakePool = pendingDelegateAfterMove;
+      if (
+        continueStakePool &&
+        prepared.actionLabel.toLowerCase().includes("protected")
+      ) {
+        setPendingDelegateAfterMove(null);
+        void syncBalancesAfterTx({
+          everyday: everydayLovelace,
+          protected: protectedBalance?.totalLovelace ?? null,
+        }).then(() => {
+          void handlePrepareDelegate(continueStakePool, {
+            skipAmountSplit: true,
+          });
+        });
+        return;
+      }
+      void syncBalancesAfterTx({
+        everyday: everydayLovelace,
+        protected: protectedBalance?.totalLovelace ?? null,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setSigningProgress(null);
     } finally {
       setSigningProgress(null);
     }
-  }
-
-  function handleSaveBlockfrostKey() {
-    const trimmed = blockfrostInput.trim();
-    if (!trimmed) {
-      setError("Enter a Cardano Preprod Blockfrost project ID.");
-      return;
-    }
-    setError(null);
-    setBlockfrostKey(trimmed);
-    setEditingKey(false);
   }
 
   const prfUnsupportedReason =
@@ -1731,7 +3014,8 @@ export function App() {
 
   useEffect(() => {
     setCommandSendFrom(protectedAddress ? "protected" : "everyday");
-    setSwapFrom(protectedAddress ? "protected" : "everyday");
+    // DEX swap is Everyday-only — don't flip Pay-from when Protected appears.
+    setSwapFrom("everyday");
   }, [protectedAddress]);
 
   useEffect(() => {
@@ -1775,18 +3059,54 @@ export function App() {
 
   const walletUnlocked = screen === "wallet" && !!session;
   const inWalletApp = surface === "wallet" && walletUnlocked;
-  const paneLabels: Record<
-    "chat" | "balances" | "swap" | "streams" | "stake" | "pay" | "settings",
-    string
-  > = {
+  const paneLabels: Record<WalletPane, string> = {
     chat: "Chat",
     balances: "Balances",
+    activity: "Activity",
     swap: "Swap",
     streams: "Streams",
     stake: "Stake",
     pay: "Pay",
     settings: "Settings",
   };
+
+  const portfolioHoldings = useMemo(() => {
+    const everyday = classifyHoldings(everydayAssets, "everyday");
+    const protectedOnes = classifyHoldings(
+      protectedBalance?.assets ?? [],
+      "protected",
+    );
+    const all = [...everyday, ...protectedOnes];
+    return {
+      tokens: all.filter((h) => h.kind === "token"),
+      nfts: all.filter((h) => h.kind === "nft"),
+    };
+  }, [everydayAssets, protectedBalance]);
+
+  // Sync floating toasts for progress + errors (never push layout)
+  useEffect(() => {
+    const progressId = "toast-progress";
+    if (signingProgress) {
+      // Hard cap so a stuck step can never pin the toast forever
+      pushToast(
+        { id: progressId, kind: "progress", title: signingProgress },
+        20_000,
+      );
+    } else {
+      dismissToast(progressId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signingProgress]);
+
+  useEffect(() => {
+    if (!error) return;
+    pushToast({
+      kind: "error",
+      title: "Something went wrong",
+      body: error,
+    }, 8000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error]);
 
   useEffect(() => {
     if (inWalletApp) {
@@ -1818,31 +3138,51 @@ export function App() {
       ) : (
     <div className={`shell wallet-shell ${walletUnlocked ? "is-open" : "is-locked"}`}>
 
-      {error && (
-        <div className="banner banner-error" role="alert">
-          <strong>Error</strong>
-          {error}
-        </div>
-      )}
-
-      {signingProgress && (
-        <div className="progress-card" role="status" aria-live="polite">
-          <div className="spinner" aria-hidden="true" />
-          <div>{signingProgress}</div>
-        </div>
-      )}
-
-      {lastTx && (
-        <div className="banner banner-ok" role="status">
-          <strong>{lastTx.label} submitted</strong>
-          Tx:{" "}
-          <a
-            href={`https://preprod.cardanoscan.io/transaction/${lastTx.txHash}`}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {lastTx.txHash}
-          </a>
+      {/* Floating side notifications — never push layout */}
+      {toasts.length > 0 && (
+        <div className="wa-toasts" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className={`wa-toast is-${t.kind}`} role="status">
+              <div className="wa-toast-body">
+                {t.kind === "progress" && (
+                  <div className="spinner" aria-hidden="true" />
+                )}
+                <div>
+                  <strong>{t.title}</strong>
+                  {t.kind === "ok" && t.href ? (
+                    <a href={t.href} target="_blank" rel="noreferrer">
+                      {t.body ?? "View on explorer"}
+                    </a>
+                  ) : t.body ? (
+                    <p>{t.body}</p>
+                  ) : null}
+                </div>
+              </div>
+              {t.kind !== "progress" && (
+                <button
+                  type="button"
+                  className="wa-toast-close"
+                  aria-label="Dismiss"
+                  onClick={() => dismissToast(t.id)}
+                >
+                  ×
+                </button>
+              )}
+              {t.kind === "ok" && (
+                <button
+                  type="button"
+                  className="wa-toast-link"
+                  onClick={() => {
+                    setWalletTab("activity");
+                    dismissToast(t.id);
+                    if (screen !== "wallet") return;
+                  }}
+                >
+                  Activity
+                </button>
+              )}
+            </div>
+          ))}
         </div>
       )}
 
@@ -1859,13 +3199,13 @@ export function App() {
           <p className="wa-unlock-lead">
             {extensionAuth
               ? "Sign in with the same passkey you use on Cetone. This tab unlocks the Chrome Everyday extension."
-              : "Everyday for spending. Protected for holdings. Secrets stay in memory."}
+              : "Spending for day-to-day. Protected for holdings. Secrets stay in memory."}
           </p>
 
           {extensionAuth ? (
             <div className="banner banner-warn" role="status">
               <strong>Cetone Everyday extension</strong>
-              Complete passkey sign-in here so the extension receives your Everyday
+              Complete passkey sign-in here so the extension receives your Spending
               account. Keep this tab on localhost while the extension is installed.
             </div>
           ) : null}
@@ -1949,7 +3289,7 @@ export function App() {
 
           <div className="banner banner-warn">
             <strong>Closing this tab wipes keys</strong>
-            Everyday&apos;s 24 words alone cannot recover Protected.
+            Spending&apos;s 24 words alone cannot recover Protected.
           </div>
 
           <span className="field-label">Dual-Account Recovery Code</span>
@@ -2077,6 +3417,7 @@ export function App() {
                 [
                   ["chat", "Chat"],
                   ["balances", "Balances"],
+                  ["activity", "Activity"],
                   ["swap", "Swap"],
                   ["streams", "Streams"],
                   ["stake", "Stake"],
@@ -2101,6 +3442,9 @@ export function App() {
                     {id === "balances" && (
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="4" y="6" width="16" height="12" rx="2.5" /><path d="M4 10h16" /></svg>
                     )}
+                    {id === "activity" && (
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 6v6l4 2" /><circle cx="12" cy="12" r="8" /></svg>
+                    )}
                     {id === "swap" && (
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M7 8h11l-2.5-2.5M17 16H6l2.5 2.5" /></svg>
                     )}
@@ -2118,8 +3462,11 @@ export function App() {
                     )}
                   </span>
                   <span className="wa-side-label">{label}</span>
-                  {id === "streams" && allStreams.length > 0 ? (
-                    <span className="wa-side-count">{allStreams.length}</span>
+                  {id === "activity" && activity.length > 0 ? (
+                    <span className="wa-side-count">{activity.length}</span>
+                  ) : null}
+                  {id === "streams" && myStreamCount > 0 ? (
+                    <span className="wa-side-count">{myStreamCount}</span>
                   ) : null}
                 </button>
               ))}
@@ -2127,7 +3474,7 @@ export function App() {
             <div className="wa-side-foot">
               <div className="wa-payout-card">
                 <div>
-                  <span>Everyday</span>
+                  <span>Spending</span>
                   <strong data-testid="everyday-balance-side">
                     {everydayLovelace !== null ? formatAda(everydayLovelace) : "—"}
                   </strong>
@@ -2190,373 +3537,1705 @@ export function App() {
             </header>
 
             {walletTab === "chat" && (
-              <div className="wa-pane">
-                <div className="wa-overview-grid">
-                  <button type="button" className="wa-stat-card is-everyday" onClick={() => setWalletTab("balances")}>
-                    <div className="wa-stat-head">
-                      <span>Everyday</span>
-                      <em>View</em>
+              <div className="wa-pane wa-pane-chat">
+                <section className="wa-chat" aria-label="Wallet commands">
+                  <div className="wa-chat-head">
+                    <div className="wa-chat-head-copy">
+                      <h3>Chat</h3>
+                      <p>
+                        {llmApiKey
+                          ? "Natural language → confirm before signing."
+                          : "Commands → confirm before signing. Add VITE_LLM_API_KEY for freer phrasing."}
+                      </p>
                     </div>
-                    <strong data-testid="everyday-balance">
-                      {everydayLovelace !== null ? formatAda(everydayLovelace) : "—"}
-                    </strong>
-                    <p>Fees, staking, and apps</p>
-                  </button>
-                  <button type="button" className="wa-stat-card is-protected" onClick={() => setWalletTab("balances")}>
-                    <div className="wa-stat-head">
-                      <span>Protected</span>
-                      <em>View</em>
+                    <div className="wa-chat-from">
+                      <label htmlFor="cmd-send-from">Pay from</label>
+                      <select
+                        id="cmd-send-from"
+                        value={commandSendFrom}
+                        onChange={(e) =>
+                          setCommandSendFrom(e.target.value as BalanceChoice)
+                        }
+                      >
+                        <option value="protected" disabled={!protectedAddress}>
+                          Protected{protectedAddress ? "" : " (setup)"}
+                        </option>
+                        <option value="everyday">{SPENDING_LABEL}</option>
+                      </select>
                     </div>
-                    <strong data-testid="protected-balance">
-                      {protectedAddress
-                        ? protectedBalance
-                          ? formatAda(protectedBalance.totalLovelace)
-                          : "—"
-                        : "Setup"}
-                    </strong>
-                    <p>Long-term vault</p>
-                  </button>
-                  <div className="wa-stat-card wa-stat-hint">
-                    <div className="wa-stat-head">
-                      <span>Signing</span>
-                    </div>
-                    <strong>Confirm first</strong>
-                    <p>Chat fills a card. Nothing auto-signs.</p>
                   </div>
-                </div>
-                <section className="wa-chat" aria-label="Intent chat">
-            <div className="wa-chat-head">
-              <div>
-                <h3>Intent</h3>
-              </div>
-              <div className="wa-chat-from">
-                <label htmlFor="cmd-send-from">From</label>
-                <select
-                  id="cmd-send-from"
-                  className="text-input"
-                  value={commandSendFrom}
-                  onChange={(e) =>
-                    setCommandSendFrom(e.target.value as BalanceChoice)
-                  }
-                >
-                  <option value="protected" disabled={!protectedAddress}>
-                    Protected{protectedAddress ? "" : " (setup needed)"}
-                  </option>
-                  <option value="everyday">Everyday</option>
-                </select>
-              </div>
-            </div>
 
-            <div className="wa-chat-log" ref={chatLogRef}>
-              {chatLog.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`wa-bubble is-${msg.role}`}
-                >
-                  {msg.text}
-                </div>
-              ))}
-              {busy && (
-                <div className="wa-bubble is-system">{busy}</div>
-              )}
-            </div>
+                  <div className="wa-chat-log" ref={chatLogRef}>
+                    {chatLog.length === 0 && !busy ? (
+                      <div className="wa-chat-empty">
+                        <strong>What do you want to do?</strong>
+                        <p>
+                          {llmApiKey
+                            ? "Say it naturally — we open a confirmation card, never auto-sign."
+                            : "Pick a suggestion or type a command. You always confirm before signing."}
+                        </p>
+                        <div className="wa-chat-suggestions">
+                          {(llmApiKey
+                            ? [
+                                {
+                                  label: "How much do I have?",
+                                  cmd: "how much ada do I have",
+                                },
+                                {
+                                  label: "Protect 5 ADA",
+                                  cmd: "move 5 ada into my vault",
+                                },
+                                {
+                                  label: "Send 2 ADA to $test",
+                                  cmd: "send 2 ada to $test",
+                                },
+                                {
+                                  label: "Swap 5 ADA to USDCx",
+                                  cmd: "swap 5 ada to usdcx",
+                                },
+                              ]
+                            : [
+                                { label: "Check balances", cmd: "balance" },
+                                {
+                                  label: "Move 5 ADA to Protected",
+                                  cmd: "move 5 ADA to protected",
+                                },
+                                {
+                                  label: "Send 2 ADA to $test",
+                                  cmd: "send 2 ADA to $test",
+                                },
+                              ]
+                          ).map((item) => (
+                            <button
+                              key={item.cmd}
+                              type="button"
+                              onClick={() => setCommandInput(item.cmd)}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {chatLog.map((msg) => (
+                          <div
+                            key={msg.id}
+                            className={`wa-bubble is-${msg.role}${
+                              msg.tone && msg.tone !== "plain"
+                                ? ` is-${msg.tone}`
+                                : ""
+                            }`}
+                          >
+                            {msg.tone === "intent" ||
+                            msg.tone === "receipt" ||
+                            msg.tone === "info" ? (
+                              <>
+                                <div className="wa-bubble-card-head">
+                                  <span className="wa-bubble-badge">
+                                    {msg.tone === "receipt"
+                                      ? "Confirmed"
+                                      : msg.tone === "intent"
+                                        ? "Review"
+                                        : "Balances"}
+                                  </span>
+                                </div>
+                                <p className="wa-bubble-lead">
+                                  {chatApproxText(msg.text)}
+                                </p>
+                                {msg.rows && msg.rows.length > 0 ? (
+                                  <dl className="wa-bubble-rows">
+                                    {msg.rows
+                                      .filter((row) => {
+                                        const k = row.label.trim().toLowerCase();
+                                        // Drop noisy / duplicate rows from older cards
+                                        return ![
+                                          "next",
+                                          "status",
+                                          "pair",
+                                          "from",
+                                        ].includes(k);
+                                      })
+                                      .slice(0, 6)
+                                      .map((row) => (
+                                        <div key={`${msg.id}-${row.label}`}>
+                                          <dt>{chatApproxText(row.label)}</dt>
+                                          <dd>{chatApproxText(row.value)}</dd>
+                                        </div>
+                                      ))}
+                                  </dl>
+                                ) : null}
+                                {msg.href ? (
+                                  <a
+                                    className="wa-bubble-link"
+                                    href={msg.href}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  >
+                                    View on Cardanoscan
+                                  </a>
+                                ) : null}
+                              </>
+                            ) : (
+                              chatApproxText(msg.text)
+                            )}
+                          </div>
+                        ))}
+                        {busy ? (
+                          <div className="wa-bubble is-system">{busy}</div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
 
-            <div className="wa-chips">
-              {[
-                "balance",
-                "move 5 ADA to protected",
-                "send 2 ADA to $test",
-                "swap 5 ADA for at least 10 CETUSD",
-              ].map((chip) => (
-                <button
-                  key={chip}
-                  type="button"
-                  className="wa-chip"
-                  onClick={() => setCommandInput(chip)}
-                >
-                  {chip}
-                </button>
-              ))}
-            </div>
-
-            <form className="wa-composer" onSubmit={handleRunCommand}>
-              <input
-                id="command-input"
-                type="text"
-                className="text-input"
-                placeholder={
-                  llmApiKey.trim()
-                    ? "e.g. send 5 ADA to $alice"
-                    : "e.g. send 5 ADA to $test"
-                }
-                aria-label="Message"
-                value={commandInput}
-                onChange={(e) => setCommandInput(e.target.value)}
-                disabled={busy !== null || signingProgress !== null}
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={busy !== null || signingProgress !== null}
-              >
-                Send
-              </button>
-            </form>
-          </section>
+                  <form className="wa-composer" onSubmit={handleRunCommand}>
+                    <input
+                      id="command-input"
+                      type="text"
+                      className="text-input"
+                      placeholder={
+                        llmApiKey
+                          ? "e.g. move 5 ada into my vault…"
+                          : "move 5 ADA to protected"
+                      }
+                      aria-label="Command"
+                      value={commandInput}
+                      onChange={(e) => setCommandInput(e.target.value)}
+                      disabled={busy !== null || signingProgress !== null}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={
+                        busy !== null ||
+                        signingProgress !== null ||
+                        !commandInput.trim()
+                      }
+                      aria-label="Run command"
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                        <path d="M5 12h14M13 6l6 6-6 6" />
+                      </svg>
+                    </button>
+                  </form>
+                </section>
               </div>
             )}
 
             {walletTab === "balances" && (
-              <div className="wa-pane">
+              <div className="wa-pane wa-pane-balances">
                 <div className="wa-pane-head">
                   <div>
                     <h2>Balances</h2>
-                    <p>Send, receive, and set up Protected.</p>
+                    <p>Accounts and holdings</p>
                   </div>
                 </div>
-                <div className="grid-2">
-            {/* Card 1: Everyday (not quantum-safe) */}
-            <section className="card">
-              <div className="balance-header">
-                <h3>Everyday</h3>
-                <span className="pill pill-warn">Ed25519</span>
-              </div>
-              <div className="balance-amount" data-testid="everyday-balance">
-                {everydayLovelace !== null
-                  ? formatAda(everydayLovelace)
-                  : blockfrostKey
-                    ? "Loading..."
-                    : "— ADA"}
-              </div>
-              <p className="balance-sub">
-                {everydayLovelace !== null
-                  ? `${everydayUtxoCount} UTxO(s) · Fees, collateral, setup`
-                  : "Connect Blockfrost to load"}
-              </p>
 
-              {formatNativeTokens(everydayAssets).length > 0 && (
-                <>
-                  <span className="field-label">Tokens</span>
-                  <div className="token-list" data-testid="everyday-tokens">
-                    {formatNativeTokens(everydayAssets).map((tok) => (
-                      <span key={tok.unit} className="token-chip">
-                        {tok.qty.toLocaleString()} {tok.name}
-                        <span className="token-chip-policy">
-                          {tok.policyId}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                </>
-              )}
-
-              <span className="field-label">Everyday Address</span>
-              <div className="mono-value" data-testid="everyday-address">
-                {session.everydayAddress}
-              </div>
-
-              <div className="actions">
-                <button
-                  className="btn btn-sm"
-                  onClick={() =>
-                    setModal({ kind: "receive", balance: "everyday" })
-                  }
-                >
-                  Receive
-                </button>
-                <button
-                  className="btn btn-sm"
-                  disabled={!blockfrostKey || signingProgress !== null}
-                  onClick={() => {
-                    setRecipientInput("");
-                    setAmountInput("");
-                    setModal({ kind: "send", balance: "everyday" });
-                  }}
-                >
-                  Send
-                </button>
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={
-                    !blockfrostKey ||
-                    !protectedAddress ||
-                    signingProgress !== null
-                  }
-                  onClick={() => {
-                    setAmountInput("");
-                    setModal({ kind: "move-to-protected" });
-                  }}
-                >
-                  Move to Protected
-                </button>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setActiveRequestLink(null);
-                    setReqAmountInput("50");
-                    setReqAssetInput("lovelace");
-                    setReqNoteInput("");
-                    setRequestModalOpen({
-                      target: "everyday",
-                      recipient: session.everydayAddress,
-                    });
-                  }}
-                >
-                  Request
-                </button>
-              </div>
-
-              <div className="divider" />
-              <button
-                className="btn btn-sm"
-                onClick={() => setRevealEverydayPhrase((v) => !v)}
-              >
-                {revealEverydayPhrase
-                  ? "Hide phrase"
-                  : "Reveal phrase"}
-              </button>
-              {revealEverydayPhrase && (
-                <>
-                  <div className="word-grid" data-testid="everyday-mnemonic">
-                    {session.accounts.everydayWords.map((word, idx) => (
-                      <div key={idx} className="word-chip">
-                        <span className="word-idx">{idx + 1}.</span>
-                        {word}
+                <div className="wa-balance-grid">
+                  <section className="wa-balance-card">
+                    <header className="wa-balance-top">
+                      <h3>Spending</h3>
+                      <p>Day-to-day</p>
+                    </header>
+                    <div className="wa-balance-hero">
+                      <div
+                        className="wa-balance-amount"
+                        data-testid="everyday-balance"
+                      >
+                        {everydayLovelace !== null
+                          ? formatAda(everydayLovelace)
+                          : blockfrostKey
+                            ? "…"
+                            : "— ADA"}
                       </div>
-                    ))}
-                  </div>
-                  <p className="small-note">
-                    Everyday only. Not your Protected seed.
-                  </p>
-                </>
-              )}
-            </section>
-
-            {/* Card 2: Protected */}
-            <section className="card card-protected">
-              <div className="balance-header">
-                <h3>Protected</h3>
-                <span className="pill pill-accent">SLH-DSA-SHA2-128s</span>
-              </div>
-
-              {!protectedAddress ? (
-                <>
-                  <div className="balance-amount">Not Set Up</div>
-                  <p className="balance-sub">
-                    One-time setup mints your Protected vault.
-                  </p>
-
-                  <label className="field-label" htmlFor="setup-initial-ada">
-                    Initial Protected Deposit (ADA, stays yours)
-                  </label>
-                  <input
-                    id="setup-initial-ada"
-                    className="text-input"
-                    value={setupInitialAda}
-                    onChange={(e) => setSetupInitialAda(e.target.value)}
-                    inputMode="decimal"
-                  />
-
-                  <div className="actions">
+                      <p className="wa-balance-note is-spacer" aria-hidden="true">
+                        &nbsp;
+                      </p>
+                    </div>
                     <button
-                      className="btn btn-primary"
-                      disabled={
-                        !blockfrostKey ||
-                        busy !== null ||
-                        signingProgress !== null
+                      type="button"
+                      className="wa-addr-chip"
+                      data-testid="everyday-address"
+                      title={session.everydayAddress}
+                      onClick={() =>
+                        copyText("everyday-addr", session.everydayAddress)
                       }
-                      onClick={handlePrepareSetupProtected}
                     >
-                      {busy ?? "Set up Protected"}
+                      <code>{shortAddr(session.everydayAddress)}</code>
+                      <span>
+                        {copiedKey === "everyday-addr" ? "Copied" : "Copy"}
+                      </span>
                     </button>
-                  </div>
+                    <div className="wa-balance-actions">
+                      <button
+                        className="btn btn-sm btn-primary"
+                        disabled={!blockfrostKey || signingProgress !== null}
+                        onClick={() => {
+                          setRecipientInput("");
+                          setAmountInput("");
+                          setSelectedAssetUnit("lovelace");
+                          setModal({ kind: "send", balance: "everyday" });
+                        }}
+                      >
+                        Send
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() =>
+                          setModal({ kind: "receive", balance: "everyday" })
+                        }
+                      >
+                        Receive
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        title="Move to Protected"
+                        disabled={
+                          !blockfrostKey ||
+                          !protectedAddress ||
+                          signingProgress !== null
+                        }
+                        onClick={() => {
+                          setAmountInput("");
+                          setSelectedAssetUnit("lovelace");
+                          setModal({ kind: "move-to-protected" });
+                        }}
+                      >
+                        Move
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setActiveRequestLink(null);
+                          setReqAmountInput("50");
+                          setReqAssetInput("lovelace");
+                          setReqNoteInput("");
+                          setRequestModalOpen({
+                            target: "everyday",
+                            recipient: session.everydayAddress,
+                          });
+                        }}
+                      >
+                        Request
+                      </button>
+                    </div>
+                  </section>
 
-                  <div className="divider" />
-                  <span className="field-label">
-                    PQ Withdraw-0 Script Hash
-                  </span>
-                  <div className="mono-value" data-testid="pq-script-hash">
-                    {session.accounts.pqScriptHash}
-                  </div>
-                  <span className="field-label">SLH-DSA Public Key</span>
-                  <div className="mono-value" data-testid="pq-public-key">
-                    {session.accounts.pqKeyPair.publicKeyHex}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="balance-amount" data-testid="protected-balance">
-                    {protectedBalance !== null
-                      ? formatAda(protectedBalance.totalLovelace)
-                      : "Loading..."}
-                  </div>
-                  <p className="balance-sub">
-                    {protectedBalance
-                      ? `Vault ${formatAda(protectedBalance.walletLovelace)} · Inbox ${formatAda(protectedBalance.ordinaryLovelace)}`
-                      : "SLH-DSA vault"}
-                  </p>
+                  <section className="wa-balance-card">
+                    <header className="wa-balance-top">
+                      <h3>Protected</h3>
+                      <p>Vault</p>
+                    </header>
 
-                  {protectedBalance &&
-                    formatNativeTokens(protectedBalance.assets).length > 0 && (
+                    {!protectedAddress ? (
                       <>
-                        <span className="field-label">Tokens</span>
-                        <div
-                          className="token-list"
-                          data-testid="protected-tokens"
+                        <div className="wa-balance-hero">
+                          <div className="wa-balance-amount">Not set up</div>
+                          <p className="wa-balance-note">
+                            One-time setup. Deposit stays yours as ADA.
+                          </p>
+                        </div>
+                        <label
+                          className="field-label"
+                          htmlFor="setup-initial-ada"
                         >
-                          {formatNativeTokens(protectedBalance.assets).map(
-                            (tok) => (
-                              <span key={tok.unit} className="token-chip">
-                                {tok.qty.toLocaleString()} {tok.name}
-                                <span className="token-chip-policy">
-                                  {tok.policyId}
-                                </span>
-                              </span>
-                            ),
-                          )}
+                          Initial deposit (ADA)
+                        </label>
+                        <input
+                          id="setup-initial-ada"
+                          className="text-input"
+                          value={setupInitialAda}
+                          onChange={(e) => setSetupInitialAda(e.target.value)}
+                          inputMode="decimal"
+                        />
+                        <div className="wa-balance-actions">
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={
+                              !blockfrostKey ||
+                              busy !== null ||
+                              signingProgress !== null
+                            }
+                            onClick={handlePrepareSetupProtected}
+                          >
+                            {busy ?? "Set up Protected"}
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="wa-balance-hero">
+                          <div
+                            className="wa-balance-amount"
+                            data-testid="protected-balance"
+                          >
+                            {protectedBalance !== null
+                              ? formatAda(protectedBalance.totalLovelace)
+                              : "…"}
+                          </div>
+                          <p className="wa-balance-note">
+                            {protectedBalance
+                              ? `${formatAda(protectedSpendableLovelace(protectedBalance))} movable · ${formatAda(MIN_PROTECTED_VAULT_LOVELACE)} reserved`
+                              : "Loading vault…"}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          className="wa-addr-chip"
+                          data-testid="protected-address"
+                          title={protectedAddress}
+                          onClick={() =>
+                            copyText("protected-addr", protectedAddress)
+                          }
+                        >
+                          <code>{shortAddr(protectedAddress)}</code>
+                          <span>
+                            {copiedKey === "protected-addr" ? "Copied" : "Copy"}
+                          </span>
+                        </button>
+                        <div className="wa-balance-actions">
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={
+                              !blockfrostKey || signingProgress !== null
+                            }
+                            onClick={() => {
+                              setRecipientInput("");
+                              setAmountInput("");
+                              setSelectedAssetUnit("lovelace");
+                              setModal({
+                                kind: "send",
+                                balance: "protected",
+                              });
+                            }}
+                          >
+                            Send
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setModal({
+                                kind: "receive",
+                                balance: "protected",
+                              })
+                            }
+                          >
+                            Receive
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            title="Move to Spending"
+                            disabled={
+                              !blockfrostKey ||
+                              signingProgress !== null ||
+                              !protectedBalance ||
+                              protectedSpendableLovelace(protectedBalance) <= 0n
+                            }
+                            onClick={() => {
+                              const max = protectedBalance
+                                ? protectedSpendableLovelace(protectedBalance)
+                                : 0n;
+                              setAmountInput(
+                                max > 0n
+                                  ? (Number(max) / 1_000_000).toString()
+                                  : "",
+                              );
+                              setSelectedAssetUnit("lovelace");
+                              setModal({ kind: "move-to-everyday" });
+                            }}
+                          >
+                            Move
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            disabled={!protectedAddress}
+                            onClick={() => {
+                              if (!protectedAddress) return;
+                              setActiveRequestLink(null);
+                              setReqAmountInput("50");
+                              setReqAssetInput("lovelace");
+                              setReqNoteInput("");
+                              setRequestModalOpen({
+                                target: "protected",
+                                recipient: protectedAddress,
+                              });
+                            }}
+                          >
+                            Request
+                          </button>
                         </div>
                       </>
                     )}
+                  </section>
+                </div>
 
-                  <span className="field-label">Protected Address</span>
-                  <div className="mono-value" data-testid="protected-address">
-                    {protectedAddress}
+                <section className="wa-assets-panel" aria-label="Holdings">
+                  <div
+                    className="wa-seg"
+                    role="tablist"
+                    aria-label="Holdings type"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={balancesHoldingsTab === "tokens"}
+                      className={
+                        balancesHoldingsTab === "tokens" ? "is-active" : ""
+                      }
+                      onClick={() => setBalancesHoldingsTab("tokens")}
+                    >
+                      Tokens
+                      {portfolioHoldings.tokens.length > 0 ? (
+                        <em>{portfolioHoldings.tokens.length}</em>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={balancesHoldingsTab === "nfts"}
+                      className={
+                        balancesHoldingsTab === "nfts" ? "is-active" : ""
+                      }
+                      onClick={() => setBalancesHoldingsTab("nfts")}
+                    >
+                      NFTs
+                      {portfolioHoldings.nfts.length > 0 ? (
+                        <em>{portfolioHoldings.nfts.length}</em>
+                      ) : null}
+                    </button>
                   </div>
 
-                  <div className="actions">
-                    <button
-                      className="btn btn-sm"
-                      onClick={() =>
-                        setModal({ kind: "receive", balance: "protected" })
+                  {balancesHoldingsTab === "tokens" ? (
+                    portfolioHoldings.tokens.length === 0 ? (
+                      <p className="wa-assets-hint">
+                        No tokens yet. Swap or receive to get started.
+                      </p>
+                    ) : (
+                      <ul
+                        className="wa-asset-list"
+                        data-testid="everyday-tokens"
+                      >
+                        {portfolioHoldings.tokens.map((tok) => (
+                          <li key={`${tok.account}-${tok.unit}`}>
+                            <button
+                              type="button"
+                              className="wa-asset-row"
+                              onClick={() =>
+                                setDetailSheet({
+                                  kind: "holding",
+                                  holding: tok,
+                                })
+                              }
+                            >
+                              <div
+                                className="wa-asset-ico"
+                                aria-hidden="true"
+                              >
+                                {tok.name.slice(0, 2).toUpperCase()}
+                              </div>
+                              <div className="wa-asset-main">
+                                <strong>{tok.name}</strong>
+                                <span>
+                                  {tok.account === "protected"
+                                    ? "Protected"
+                                    : "Spending"}
+                                </span>
+                              </div>
+                              <strong className="wa-asset-qty">
+                                {tok.displayQty}
+                              </strong>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  ) : portfolioHoldings.nfts.length === 0 ? (
+                    <p className="wa-assets-hint">
+                      {protectedAddress
+                        ? "No NFTs yet."
+                        : "Set up Protected to mint your vault NFT."}
+                    </p>
+                  ) : (
+                    <ul className="wa-asset-list">
+                      {portfolioHoldings.nfts.map((nft) => (
+                        <li key={`${nft.account}-${nft.unit}`}>
+                          <button
+                            type="button"
+                            className="wa-asset-row"
+                            onClick={() =>
+                              setDetailSheet({
+                                kind: "holding",
+                                holding: nft,
+                              })
+                            }
+                          >
+                            <div
+                              className="wa-asset-ico is-nft"
+                              aria-hidden="true"
+                            >
+                              {nft.name.slice(0, 1).toUpperCase()}
+                            </div>
+                            <div className="wa-asset-main">
+                              <strong>{nft.name}</strong>
+                              <span>
+                                {nft.account === "protected"
+                                  ? "Protected"
+                                  : "Spending"}
+                                {nft.name === "Protected vault"
+                                  ? " · vault key"
+                                  : ""}
+                              </span>
+                            </div>
+                            <strong className="wa-asset-qty">
+                              {nft.displayQty}
+                            </strong>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {walletTab === "activity" && (
+              <div className="wa-pane wa-pane-activity">
+                <div className="wa-pane-head">
+                  <div>
+                    <h2>Activity</h2>
+                    <p>
+                      {activity.length === 0
+                        ? "Confirmed txs from this session"
+                        : `${activity.length} this session · Preprod`}
+                    </p>
+                  </div>
+                </div>
+
+                {activity.length === 0 ? (
+                  <section className="wa-activity-empty">
+                    <div className="wa-activity-empty-mark" aria-hidden="true">
+                      ⇄
+                    </div>
+                    <strong>Nothing here yet</strong>
+                    <p>
+                      Swaps, sends, streams, and setup show up after you confirm
+                      in chat or the wallet screens.
+                    </p>
+                    <div className="wa-activity-empty-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => setWalletTab("swap")}
+                      >
+                        Open Swap
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setWalletTab("chat")}
+                      >
+                        Open Chat
+                      </button>
+                    </div>
+                  </section>
+                ) : (
+                  <>
+                    <div
+                      className="wa-activity-filters"
+                      role="tablist"
+                      aria-label="Filter activity"
+                    >
+                      {(
+                        [
+                          ["all", "All"],
+                          ["swap", "Swaps"],
+                          ["send", "Sends"],
+                          ["stream", "Streams"],
+                          ["stake", "Stake"],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activityFilter === id}
+                          className={`wa-activity-chip${
+                            activityFilter === id ? " is-active" : ""
+                          }`}
+                          onClick={() => setActivityFilter(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {(() => {
+                      const filtered =
+                        activityFilter === "all"
+                          ? activity
+                          : activity.filter((a) =>
+                              activityFilter === "swap"
+                                ? a.kind === "swap" || a.kind === "cancel"
+                                : a.kind === activityFilter,
+                            );
+                      if (filtered.length === 0) {
+                        return (
+                          <section className="wa-activity-empty is-filter">
+                            <strong>No {activityFilter} yet</strong>
+                            <p>Try another filter or make a new transaction.</p>
+                          </section>
+                        );
+                      }
+                      const groups = new Map<string, ActivityItem[]>();
+                      for (const item of filtered) {
+                        const key = activityDayLabel(item.at);
+                        const list = groups.get(key) ?? [];
+                        list.push(item);
+                        groups.set(key, list);
+                      }
+                      return (
+                        <div className="wa-activity-feed">
+                          {[...groups.entries()].map(([day, items]) => (
+                            <section key={day} className="wa-activity-day">
+                              <h3 className="wa-activity-day-label">{day}</h3>
+                              <ul className="wa-activity-list">
+                                {items.map((item) => {
+                                  const title =
+                                    item.title ||
+                                    activityKindLabel(item.kind);
+                                  const detail = item.secondaryAmount
+                                    ? chatApproxText(
+                                        `${item.amount ?? ""} → ${item.secondaryAmount}`,
+                                      )
+                                    : item.amount
+                                      ? chatApproxText(item.amount)
+                                      : item.subtitle || "On Preprod";
+                                  const time = new Date(
+                                    item.at,
+                                  ).toLocaleTimeString(undefined, {
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  });
+                                  return (
+                                    <li key={item.id}>
+                                      <button
+                                        type="button"
+                                        className="wa-activity-item"
+                                        onClick={() =>
+                                          setDetailSheet({
+                                            kind: "activity",
+                                            item,
+                                          })
+                                        }
+                                      >
+                                        <span
+                                          className={`wa-activity-ico is-${item.kind}`}
+                                          aria-hidden="true"
+                                        >
+                                          {item.kind === "swap"
+                                            ? "⇄"
+                                            : item.kind === "cancel"
+                                              ? "×"
+                                              : item.kind === "stream"
+                                                ? "↻"
+                                                : item.kind === "stake"
+                                                  ? "★"
+                                                  : item.kind === "setup"
+                                                    ? "◆"
+                                                    : "→"}
+                                        </span>
+                                        <div className="wa-activity-main">
+                                          <strong>{title}</strong>
+                                          <span>
+                                            {detail}
+                                            <em> · {time}</em>
+                                          </span>
+                                        </div>
+                                        <div className="wa-activity-side">
+                                          {item.secondaryAmount ? (
+                                            <strong className="wa-activity-out">
+                                              {chatApproxText(
+                                                item.secondaryAmount,
+                                              )}
+                                            </strong>
+                                          ) : item.amount ? (
+                                            <strong className="wa-activity-amt">
+                                              {chatApproxText(item.amount)}
+                                            </strong>
+                                          ) : (
+                                            <span className="wa-activity-badge">
+                                              {activityKindLabel(item.kind)}
+                                            </span>
+                                          )}
+                                          <span
+                                            className="wa-activity-chevron"
+                                            aria-hidden="true"
+                                          >
+                                            ›
+                                          </span>
+                                        </div>
+                                      </button>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            </section>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+            )}
+
+            {walletTab === "swap" && (
+              <div className="wa-pane">
+                <div className="wa-pane-head">
+                  <div>
+                    <h2>Swap</h2>
+                    <p>ADA → tokens on Preprod Minswap</p>
+                  </div>
+                  <div className="wa-desk-status">
+                    <span
+                      className={`wa-live-dot ${
+                        swapQuote?.best || adaUsd != null ? "is-on" : ""
+                      }`}
+                    />
+                    {swapQuoteLoading
+                      ? "Updating quote…"
+                      : swapQuote?.best
+                        ? "Live quote"
+                        : adaUsd != null
+                          ? "ADA price live"
+                          : "Connecting…"}
+                  </div>
+                </div>
+
+                <section className="wa-desk" aria-label="Swap">
+                  <div className="wa-ticket">
+                    <div className="wa-ticket-rate">
+                      {swapDisplay.rateToken ??
+                        (swapTokenLoading
+                          ? "Loading tokens…"
+                          : "Pick a token to see the rate")}
+                      {swapDisplay.rateUsd
+                        ? ` · ${swapDisplay.rateUsd}`
+                        : ""}
+                    </div>
+                    <form
+                      className="wa-ticket-form"
+                      onSubmit={handlePrepareSwapOrder}
+                    >
+                      <label className="wa-field">
+                        <span>Pay from</span>
+                        <div className="wa-field-static">Spending</div>
+                      </label>
+                      <label className="wa-field">
+                        <span>You pay</span>
+                        <div className="wa-field-inline">
+                          <input
+                            inputMode="decimal"
+                            value={swapOfferAda}
+                            onChange={(e) => setSwapOfferAda(e.target.value)}
+                            placeholder="5"
+                          />
+                          <em>ADA</em>
+                        </div>
+                        <span className="wa-field-fiat">
+                          {swapDisplay.payUsd != null
+                            ? `~$${swapDisplay.payUsd.toFixed(2)}`
+                            : " "}
+                        </span>
+                      </label>
+                      <label className="wa-field">
+                        <span>You receive</span>
+                        <select
+                          value={swapTokenOut?.unit ?? ""}
+                          disabled={swapTokenLoading || swapTokenOptions.length === 0}
+                          onChange={(e) => {
+                            const next = swapTokenOptions.find(
+                              (t) => t.unit === e.target.value,
+                            );
+                            if (next) setSwapTokenOut(next);
+                          }}
+                        >
+                          {swapTokenLoading && (
+                            <option value="">Loading tokens…</option>
+                          )}
+                          {!swapTokenLoading && swapTokenOptions.length === 0 && (
+                            <option value="">No pool tokens found</option>
+                          )}
+                          {swapTokenOptions.map((t) => (
+                            <option key={t.unit} value={t.unit}>
+                              {t.ticker}
+                              {t.name && t.name !== t.ticker
+                                ? ` — ${t.name}`
+                                : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="wa-quote">
+                        <div>
+                          <span>You get</span>
+                          <strong>
+                            {swapDisplay.outHuman
+                              ? `~${swapDisplay.outHuman} ${swapTokenOut?.ticker ?? ""}`
+                              : swapQuoteLoading
+                                ? "Fetching quote…"
+                                : "—"}
+                          </strong>
+                        </div>
+                        <em>
+                          {swapDisplay.outUsd != null
+                            ? `~$${swapDisplay.outUsd.toFixed(2)}`
+                            : swapDisplay.minHuman
+                              ? `~${swapDisplay.minHuman} floor · ${swapDisplay.impactPct?.toFixed(2) ?? "0"}% impact · 1% slip`
+                              : swapQuoteError ?? "Waiting for quote"}
+                          {swapDisplay.outUsd != null && swapDisplay.minHuman
+                            ? ` · ~${swapDisplay.minHuman} floor`
+                            : ""}
+                        </em>
+                      </div>
+                      <div className="wa-route-row" role="group" aria-label="Route">
+                        <button
+                          type="button"
+                          className={`wa-route-chip${
+                            swapPreferredDex === "auto" ? " is-active" : ""
+                          }`}
+                          onClick={() => setSwapPreferredDex("auto")}
+                        >
+                          <span>Auto</span>
+                          <em>
+                            {swapQuote?.routes[0] && swapTokenOut
+                              ? `~${formatDexAmount(
+                                  swapQuote.routes[0].amountOut,
+                                  swapTokenOut.decimals,
+                                )} ${swapTokenOut.ticker}`
+                              : "Best rate"}
+                          </em>
+                        </button>
+                        {DEX_VENUES.map((v) => {
+                          const route = swapQuote?.routes.find(
+                            (r) => r.venue === v.id,
+                          );
+                          return (
+                            <button
+                              key={v.id}
+                              type="button"
+                              className={`wa-route-chip${
+                                swapPreferredDex === v.id ? " is-active" : ""
+                              }`}
+                              onClick={() => setSwapPreferredDex(v.id)}
+                              disabled={!route && !!swapQuote}
+                            >
+                              <span>{v.label}</span>
+                              <em>
+                                {route && swapTokenOut
+                                  ? `~${formatDexAmount(
+                                      route.amountOut,
+                                      swapTokenOut.decimals,
+                                    )} ${swapTokenOut.ticker}`
+                                  : "—"}
+                              </em>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="wa-ticket-actions">
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={
+                            !blockfrostKey ||
+                            !swapQuote?.best ||
+                            busy !== null ||
+                            signingProgress !== null
+                          }
+                        >
+                          {busy ?? "Review swap"}
+                        </button>
+                      </div>
+                      <p className="wa-ticket-hint">
+                        Minswap batcher fills this against Preprod pool liquidity
+                        in about 1–2 minutes.
+                      </p>
+                    </form>
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {walletTab === "streams" && (
+              <div className="wa-pane">
+                <div className="wa-pane-head">
+                  <div>
+                    <h2>Streams</h2>
+                    <p>
+                      Vest to one person, or run team payroll in batch
+                    </p>
+                  </div>
+                </div>
+                <section className="wa-desk" aria-label="Streams">
+              <div className="wa-ticket">
+                <div className="wa-seg wa-seg-compose" role="tablist" aria-label="Stream type">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={streamComposeMode === "single"}
+                    className={streamComposeMode === "single" ? "is-active" : ""}
+                    onClick={() => setStreamComposeMode("single")}
+                  >
+                    Single stream
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={streamComposeMode === "payroll"}
+                    className={streamComposeMode === "payroll" ? "is-active" : ""}
+                    onClick={() => setStreamComposeMode("payroll")}
+                  >
+                    Team payroll
+                    {payrollRows.length > 0 ? (
+                      <em>{payrollRows.length}</em>
+                    ) : null}
+                  </button>
+                </div>
+
+                {streamComposeMode === "single" ? (
+              <form className="wa-ticket-form" onSubmit={handlePrepareCreateStream}>
+                <div className="wa-ticket-pair">
+                  <label className="wa-field">
+                    <span>From</span>
+                    <select
+                      value={streamFrom}
+                      onChange={(e) =>
+                        setStreamFrom(e.target.value as BalanceChoice)
                       }
                     >
-                      Receive
-                    </button>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={!blockfrostKey || signingProgress !== null}
-                      onClick={() => {
-                        setRecipientInput("");
-                        setAmountInput("");
-                        setModal({ kind: "send", balance: "protected" });
+                      <option value="everyday">{SPENDING_LABEL}</option>
+                      <option value="protected" disabled={!protectedAddress}>
+                        Protected{!protectedAddress ? " (set up first)" : ""}
+                      </option>
+                    </select>
+                  </label>
+                  <label className="wa-field">
+                    <span>Asset</span>
+                    <select
+                      value={streamAssetUnit}
+                      onChange={(e) => setStreamAssetUnit(e.target.value)}
+                    >
+                      <option value="lovelace">ADA</option>
+                      {streamAssetOptions.map((tok) => (
+                        <option key={tok.unit} value={tok.unit}>
+                          {tok.name}
+                          {tok.qty > 0n ? ` · ${tok.qty.toLocaleString()}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <label className="wa-field">
+                  <span>Beneficiary</span>
+                  <input
+                    className="mono-input"
+                    value={streamRecipient}
+                    onChange={(e) => setStreamRecipient(e.target.value)}
+                    placeholder="addr_test1…, $handle, or protected"
+                  />
+                </label>
+                <div className="wa-ticket-pair">
+                  <label className="wa-field">
+                    <span>
+                      Amount
+                      {streamAssetUnit === "lovelace"
+                        ? " (ADA)"
+                        : ` (${
+                            PREPROD_STABLECOINS.find(
+                              (s) =>
+                                s.policyId + s.assetNameHex === streamAssetUnit,
+                            )?.ticker ?? "units"
+                          })`}
+                    </span>
+                    <input
+                      inputMode="decimal"
+                      value={streamAmount}
+                      onChange={(e) => setStreamAmount(e.target.value)}
+                      placeholder="10"
+                    />
+                  </label>
+                  <label className="wa-field">
+                    <span>Recovery after end (days)</span>
+                    <input
+                      inputMode="numeric"
+                      value={streamRecoveryDays}
+                      onChange={(e) => setStreamRecoveryDays(e.target.value)}
+                      placeholder={`${DEFAULT_RECOVERY_GRACE_MS / 86_400_000}`}
+                    />
+                  </label>
+                </div>
+
+                <div className="wa-stream-timing">
+                  <div className="wa-stream-timing-head">
+                    <span className="field-label">Duration</span>
+                    <div
+                      className="wa-stream-presets"
+                      role="group"
+                      aria-label="Duration"
+                    >
+                      {(
+                        [
+                          { key: "1d", label: "1 day", ms: 86_400_000 },
+                          { key: "1w", label: "1 week", ms: 7 * 86_400_000 },
+                          { key: "30d", label: "30 days", ms: 30 * 86_400_000 },
+                          { key: "90d", label: "90 days", ms: 90 * 86_400_000 },
+                        ] as const
+                      ).map((preset) => (
+                        <button
+                          key={preset.key}
+                          type="button"
+                          className={`wa-stream-preset${
+                            streamDurationKey === preset.key ? " is-active" : ""
+                          }`}
+                          onClick={() => {
+                            setStreamDurationKey(preset.key);
+                            const start = new Date();
+                            start.setSeconds(0, 0);
+                            const end = new Date(start.getTime() + preset.ms);
+                            setStreamStart(toLocalDatetimeValue(start));
+                            setStreamEnd(toLocalDatetimeValue(end));
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className={`wa-stream-preset${
+                          streamDurationKey === "custom" ? " is-active" : ""
+                        }`}
+                        onClick={() => setStreamDurationKey("custom")}
+                      >
+                        Custom
+                      </button>
+                    </div>
+                  </div>
+                  <div className="wa-stream-times">
+                    <label className="wa-time-field">
+                      <span>Starts</span>
+                      <div className="wa-time-inputs">
+                        <input
+                          type="date"
+                          value={streamStart.slice(0, 10)}
+                          onChange={(e) => {
+                            setStreamDurationKey("custom");
+                            const time = streamStart.slice(11, 16) || "00:00";
+                            setStreamStart(`${e.target.value}T${time}`);
+                          }}
+                        />
+                        <input
+                          type="time"
+                          value={streamStart.slice(11, 16) || "00:00"}
+                          onChange={(e) => {
+                            setStreamDurationKey("custom");
+                            const date = streamStart.slice(0, 10);
+                            setStreamStart(`${date}T${e.target.value}`);
+                          }}
+                        />
+                      </div>
+                    </label>
+                    <span className="wa-stream-to" aria-hidden="true">
+                      →
+                    </span>
+                    <label className="wa-time-field">
+                      <span>Ends</span>
+                      <div className="wa-time-inputs">
+                        <input
+                          type="date"
+                          value={streamEnd.slice(0, 10)}
+                          onChange={(e) => {
+                            setStreamDurationKey("custom");
+                            const time = streamEnd.slice(11, 16) || "00:00";
+                            setStreamEnd(`${e.target.value}T${time}`);
+                          }}
+                        />
+                        <input
+                          type="time"
+                          value={streamEnd.slice(11, 16) || "00:00"}
+                          onChange={(e) => {
+                            setStreamDurationKey("custom");
+                            const date = streamEnd.slice(0, 10);
+                            setStreamEnd(`${date}T${e.target.value}`);
+                          }}
+                        />
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="wa-ticket-actions">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={
+                      !blockfrostKey || busy !== null || signingProgress !== null
+                    }
+                  >
+                    {busy ?? "Review stream"}
+                  </button>
+                </div>
+              </form>
+                ) : (
+                  <div className="wa-payroll-panel">
+                    <div className="wa-payroll-hero">
+                      <div>
+                        <strong>Pay a team with vesting streams</strong>
+                        <p>
+                          Paste one row per person. Cetone opens a linear stream
+                          for each — they claim as it unlocks.
+                        </p>
+                      </div>
+                      <span className="wa-payroll-badge">Batch</span>
+                    </div>
+
+                    <div className="wa-ticket-pair">
+                      <label className="wa-field">
+                        <span>Fund from</span>
+                        <select
+                          value={streamFrom}
+                          onChange={(e) =>
+                            setStreamFrom(e.target.value as BalanceChoice)
+                          }
+                        >
+                          <option value="everyday">{SPENDING_LABEL}</option>
+                          <option
+                            value="protected"
+                            disabled={!protectedAddress}
+                          >
+                            Protected
+                            {!protectedAddress ? " (set up first)" : ""}
+                          </option>
+                        </select>
+                      </label>
+                      <label className="wa-field">
+                        <span>Payroll asset</span>
+                        <select
+                          value={streamAssetUnit}
+                          onChange={(e) => setStreamAssetUnit(e.target.value)}
+                        >
+                          <option value="lovelace">ADA</option>
+                          {streamAssetOptions.map((tok) => (
+                            <option key={tok.unit} value={tok.unit}>
+                              {tok.name}
+                              {tok.qty > 0n
+                                ? ` · ${tok.qty.toLocaleString()}`
+                                : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <label className="wa-field">
+                      <span>CSV rows</span>
+                      <textarea
+                        className="wa-payroll-input"
+                        spellCheck={false}
+                        placeholder={`addr_test1…, 50, 2026-12-13T00:00:00Z, 2027-03-13T00:00:00Z\naddr_test1…, 25, 2026-12-13T00:00:00Z, 2027-01-13T00:00:00Z`}
+                        value={payrollInput}
+                        onChange={(e) => setPayrollInput(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="wa-payroll-format">
+                      <span>Format</span>
+                      <code>address, amount, startISO, endISO</code>
+                      <button
+                        type="button"
+                        className="wa-text-link"
+                        onClick={() => {
+                          const start = new Date();
+                          start.setMinutes(0, 0, 0);
+                          const end = new Date(
+                            start.getTime() + 90 * 86_400_000,
+                          );
+                          const sample = `${session.everydayAddress}, 50, ${start.toISOString()}, ${end.toISOString()}`;
+                          setPayrollInput((prev) =>
+                            prev.trim() ? `${prev.trim()}\n${sample}` : sample,
+                          );
+                        }}
+                      >
+                        Insert sample row
+                      </button>
+                    </div>
+
+                    <div className="wa-ticket-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={handleReviewPayroll}
+                        disabled={!payrollInput.trim()}
+                      >
+                        Parse payroll
+                      </button>
+                      {payrollRows.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setPayrollRows([])}
+                        >
+                          Clear list
+                        </button>
+                      )}
+                    </div>
+
+                    {payrollRows.length > 0 && (
+                      <div className="wa-payroll-rows">
+                        <div className="wa-payroll-rows-head">
+                          <strong>
+                            {payrollRows.length} ready to create
+                          </strong>
+                          <span>
+                            Uses{" "}
+                            {streamAssetUnit === "lovelace"
+                              ? "ADA"
+                              : hexToAsciiLabel(streamAssetUnit.slice(56))}{" "}
+                            from{" "}
+                            {streamFrom === "protected"
+                              ? "Protected"
+                              : "Spending"}
+                          </span>
+                        </div>
+                        {payrollRows.map((row, idx) => (
+                          <div key={idx} className="wa-payroll-row">
+                            <div className="wa-payroll-row-main">
+                              <strong>
+                                {row.tokenTotal !== undefined
+                                  ? `${row.amountAda} units`
+                                  : formatAda(row.lovelace)}
+                              </strong>
+                              <span>
+                                {shortAddr(row.address, 14, 10)}
+                              </span>
+                              <em>
+                                {new Date(row.startMs).toLocaleDateString()} →{" "}
+                                {new Date(row.endMs).toLocaleDateString()}
+                              </em>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={
+                                !blockfrostKey ||
+                                busy !== null ||
+                                signingProgress !== null
+                              }
+                              onClick={() => handlePreparePayrollRow(idx)}
+                            >
+                              Create stream
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {(() => {
+                const myHashes = new Set<string>([
+                  deserializeAddress(session.everydayAddress).pubKeyHash,
+                  session.accounts.pqScriptHash,
+                ]);
+                const nowMs = streamNowMs;
+                const incoming = allStreams.filter((s) =>
+                  myHashes.has(s.datum.beneficiary.hash),
+                );
+                const outgoing = allStreams.filter((s) =>
+                  myHashes.has(s.datum.locker.hash),
+                );
+                const list =
+                  streamListTab === "incoming" ? incoming : outgoing;
+
+                const claimableLabel = (s: VestingStreamUtxo) => {
+                  const { claimableLovelace, claimableTokens } =
+                    computeStreamClaimable(s, nowMs);
+                  const parts: string[] = [];
+                  if (claimableLovelace > 0n) {
+                    parts.push(formatAda(claimableLovelace));
+                  }
+                  for (const t of claimableTokens) {
+                    if (t.amount <= 0n) continue;
+                    const known = PREPROD_STABLECOINS.find(
+                      (x) =>
+                        x.policyId === t.policyId &&
+                        x.assetNameHex === t.assetNameHex,
+                    );
+                    parts.push(
+                      known
+                        ? formatStableAmount(
+                            t.amount,
+                            known.decimals,
+                            known.ticker,
+                          )
+                        : formatTokenAmount(t.amount, t.assetNameHex),
+                    );
+                  }
+                  return parts.length > 0 ? parts.join(" + ") : "0";
+                };
+
+                const canClaim = (s: VestingStreamUtxo) => {
+                  const { claimableLovelace, claimableTokens } =
+                    computeStreamClaimable(s, nowMs);
+                  return (
+                    claimableLovelace > 0n ||
+                    claimableTokens.some((t) => t.amount > 0n)
+                  );
+                };
+
+                return (
+                  <div className="wa-stream-board">
+                    <div className="wa-seg" role="tablist">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={streamListTab === "incoming"}
+                        className={
+                          streamListTab === "incoming" ? "is-active" : ""
+                        }
+                        onClick={() => setStreamListTab("incoming")}
+                      >
+                        Incoming
+                        <em>{incoming.length}</em>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={streamListTab === "outgoing"}
+                        className={
+                          streamListTab === "outgoing" ? "is-active" : ""
+                        }
+                        onClick={() => setStreamListTab("outgoing")}
+                      >
+                        Outgoing
+                        <em>{outgoing.length}</em>
+                      </button>
+                    </div>
+
+                    {list.length === 0 ? (
+                      <div className="wa-stream-empty">
+                        <strong>
+                          {streamListTab === "incoming"
+                            ? "No incoming streams"
+                            : "No outgoing streams"}
+                        </strong>
+                        <p>
+                          {streamListTab === "incoming"
+                            ? "When someone streams to you, claimable balance shows up here."
+                            : "Create a stream above to start vesting to a recipient."}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="wa-stream-cards">
+                        {list.map((s) => {
+                          const ref = `${s.utxo.input.txHash}#${s.utxo.input.outputIndex}`;
+                          const pct = streamProgressPct(s, nowMs);
+                          if (streamListTab === "incoming") {
+                            const { isFullyVested } = computeStreamClaimable(
+                              s,
+                              nowMs,
+                            );
+                            return (
+                              <article key={ref} className="wa-stream-card">
+                                <div className="wa-stream-card-top">
+                                  <div>
+                                    <strong>{streamPrimaryLabel(s)}</strong>
+                                    <span>
+                                      {streamRatePerDayLabel(s)}
+                                      {isFullyVested ? " · Complete" : ""}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={
+                                      !canClaim(s) ||
+                                      busy !== null ||
+                                      signingProgress !== null
+                                    }
+                                    onClick={() =>
+                                      handlePrepareClaimStream(s)
+                                    }
+                                  >
+                                    Claim {claimableLabel(s)}
+                                  </button>
+                                </div>
+                                <div className="wa-stream-meter">
+                                  <div style={{ width: `${pct}%` }} />
+                                </div>
+                                <div className="wa-stream-card-meta">
+                                  <span>{pct.toFixed(0)}% unlocked</span>
+                                  <span>
+                                    {new Date(
+                                      s.datum.startTime,
+                                    ).toLocaleDateString()}{" "}
+                                    →{" "}
+                                    {new Date(
+                                      s.datum.endTime,
+                                    ).toLocaleDateString()}
+                                  </span>
+                                </div>
+                              </article>
+                            );
+                          }
+                          const canReclaim = nowMs > s.datum.recoveryTime;
+                          return (
+                            <article key={ref} className="wa-stream-card">
+                              <div className="wa-stream-card-top">
+                                <div>
+                                  <strong>{streamPrimaryLabel(s)}</strong>
+                                  <span>
+                                    {streamRatePerDayLabel(s)} ·{" "}
+                                    {s.datum.beneficiary.kind === "script"
+                                      ? "to Protected"
+                                      : "to Spending"}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={
+                                    !canReclaim ||
+                                    busy !== null ||
+                                    signingProgress !== null
+                                  }
+                                  onClick={() =>
+                                    handlePrepareReclaimStream(s)
+                                  }
+                                >
+                                  {canReclaim ? "Reclaim" : "Active"}
+                                </button>
+                              </div>
+                              <div className="wa-stream-meter">
+                                <div style={{ width: `${pct}%` }} />
+                              </div>
+                              <div className="wa-stream-card-meta">
+                                <span>{pct.toFixed(0)}% streamed</span>
+                                <span>
+                                  Ends{" "}
+                                  {new Date(
+                                    s.datum.endTime,
+                                  ).toLocaleDateString()}
+                                </span>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </section>
+              </div>
+            )}
+
+            {walletTab === "stake" && (
+              <div className="wa-pane">
+                <div className="wa-pane-head">
+                  <div>
+                    <h2>Stake</h2>
+                    <p>Earn rewards on Spending ADA · Protected stays vaulted</p>
+                  </div>
+                  <button
+                    className="btn btn-sm"
+                    disabled={!blockfrostKey || stakeRefreshing}
+                    onClick={() => void refreshEverydayStakeInfo()}
+                  >
+                    {stakeRefreshing ? "Refreshing…" : "Refresh"}
+                  </button>
+                </div>
+                <section className="wa-desk" aria-label="Spending staking">
+                  <div className="wa-stake-stats">
+                    <div>
+                      <span>Controlled</span>
+                      <strong>
+                        {stakeInfo
+                          ? formatAda(stakeInfo.controlledAmountLovelace)
+                          : "—"}
+                      </strong>
+                    </div>
+                    <div>
+                      <span>Rewards</span>
+                      <strong>
+                        {stakeInfo
+                          ? formatAda(stakeInfo.withdrawableLovelace)
+                          : "—"}
+                      </strong>
+                    </div>
+                    <div className="wa-stake-pool">
+                      <span>Delegation</span>
+                      <strong>
+                        {stakeInfo?.poolId
+                          ? (() => {
+                              const known = PREPROD_STAKE_POOLS.find(
+                                (p) => p.poolId === stakeInfo.poolId,
+                              );
+                              return known
+                                ? `[${known.ticker}] ${known.name}`
+                                : shortAddr(stakeInfo.poolId, 10, 6);
+                            })()
+                          : stakeInfo?.registered
+                            ? "Registered · pick a pool"
+                            : "Not staked yet"}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="wa-ticket">
+                    <form
+                      className="wa-ticket-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handlePrepareDelegate(
+                          customPoolInput.trim() || selectedPoolId,
+                        );
                       }}
                     >
-                      Send
-                    </button>
+                      <label className="wa-field">
+                        <span>Amount to stake</span>
+                        <div className="wa-field-inline wa-field-inline-max">
+                          <input
+                            inputMode="decimal"
+                            value={stakeAmountAda}
+                            onChange={(e) => {
+                              setStakeAmountTouched(true);
+                              setStakeAmountAda(e.target.value);
+                            }}
+                            placeholder="0"
+                          />
+                          <button
+                            type="button"
+                            className="wa-max-btn"
+                            onClick={() => {
+                              if (everydayLovelace === null) return;
+                              setStakeAmountTouched(true);
+                              const reserve = 3_000_000n;
+                              const max =
+                                everydayLovelace > reserve
+                                  ? everydayLovelace - reserve
+                                  : 0n;
+                              setStakeAmountAda(
+                                max > 0n
+                                  ? (Number(max) / 1e6).toFixed(2)
+                                  : "0",
+                              );
+                            }}
+                          >
+                            Max
+                          </button>
+                          <em>ADA</em>
+                        </div>
+                        <span className="wa-field-fiat">
+                          Available{" "}
+                          {everydayLovelace !== null
+                            ? formatAda(everydayLovelace)
+                            : "—"}
+                        </span>
+                      </label>
+                      <label className="wa-field">
+                        <span>Stake pool</span>
+                        <select
+                          value={selectedPoolId}
+                          onChange={(e) => {
+                            setSelectedPoolId(e.target.value);
+                            setCustomPoolInput("");
+                          }}
+                        >
+                          {PREPROD_STAKE_POOLS.map((p) => (
+                            <option key={p.poolId} value={p.poolId}>
+                              [{p.ticker}] {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="wa-field">
+                        <span>Custom pool ID (optional)</span>
+                        <input
+                          value={customPoolInput}
+                          onChange={(e) => setCustomPoolInput(e.target.value)}
+                          placeholder="pool1…"
+                        />
+                      </label>
+                      <p className="wa-ticket-hint">
+                        Cardano delegates your Spending wallet. If you stake
+                        less than your balance, leftover ADA moves to Protected
+                        first. First-time register adds a refundable 2 ADA
+                        deposit.
+                      </p>
+                      <div className="wa-ticket-actions">
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={
+                            !blockfrostKey ||
+                            busy !== null ||
+                            signingProgress !== null
+                          }
+                        >
+                          {busy ?? "Review stake"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={
+                            !blockfrostKey ||
+                            !stakeInfo ||
+                            stakeInfo.withdrawableLovelace <= 0n ||
+                            busy !== null ||
+                            signingProgress !== null
+                          }
+                          onClick={() => void handlePrepareWithdrawRewards()}
+                        >
+                          Withdraw rewards
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {walletTab === "pay" && (
+              <div className="wa-pane">
+                <div className="wa-pane-head">
+                  <div>
+                    <h2>Pay</h2>
+                    <p>Create a request, share link or QR, track payment.</p>
+                  </div>
+                  <div className="wa-pay-create">
                     <button
-                      className="btn btn-sm"
-                      disabled={!blockfrostKey || signingProgress !== null}
+                      type="button"
+                      className="btn btn-primary"
                       onClick={() => {
-                        setAmountInput("");
-                        setModal({ kind: "move-to-everyday" });
+                        setActiveRequestLink(null);
+                        setReqAmountInput("50");
+                        setReqAssetInput("lovelace");
+                        setReqNoteInput("");
+                        setRequestModalOpen({
+                          target: "everyday",
+                          recipient: session.everydayAddress,
+                        });
                       }}
                     >
-                      Move to Everyday
+                      Request to Spending
                     </button>
                     <button
-                      className="btn btn-sm"
+                      type="button"
+                      className="btn"
                       disabled={!protectedAddress}
                       onClick={() => {
                         if (!protectedAddress) return;
@@ -2570,868 +5249,187 @@ export function App() {
                         });
                       }}
                     >
-                      Request
+                      Request to Protected
                     </button>
                   </div>
-
-                  <div className="divider" />
-                  <span className="field-label">PQ Withdraw-0 Script Hash</span>
-                  <div className="mono-value" data-testid="pq-script-hash">
-                    {session.accounts.pqScriptHash}
-                  </div>
-                  <span className="field-label">SLH-DSA Public Key</span>
-                  <div className="mono-value" data-testid="pq-public-key">
-                    {session.accounts.pqKeyPair.publicKeyHex}
-                  </div>
-                </>
-              )}
-            </section>
-          </div>
-              </div>
-            )}
-
-            {walletTab === "swap" && (
-              <div className="wa-pane">
-                <div className="wa-pane-head">
-                  <div>
-                    <h2>Swap</h2>
-                    <p>Limit orders on Preprod.</p>
-                  </div>
-                </div>
-                <section className="card" aria-label="Swap">
-            <div className="balance-header">
-              <div>
-                <h3>Swap</h3>
-                <p className="small-note" style={{ marginTop: 2 }}>
-                  On-chain limit order. Demo rate: 1 ADA = 2 CETUSD.
-                </p>
-              </div>
-              <span className="pill">Demo rate: 1 ADA = 2 CETUSD</span>
-            </div>
-
-            <form onSubmit={handlePrepareSwapOrder}>
-              <div className="swap-grid">
-                <div>
-                  <label className="field-label" htmlFor="swap-from">
-                    From Balance
-                  </label>
-                  <select
-                    id="swap-from"
-                    className="text-input"
-                    value={swapFrom}
-                    onChange={(e) =>
-                      setSwapFrom(e.target.value as BalanceChoice)
-                    }
-                  >
-                    <option value="protected" disabled={!protectedAddress}>
-                      Protected{protectedAddress ? "" : " (not set up)"}
-                    </option>
-                    <option value="everyday">Everyday</option>
-                  </select>
                 </div>
 
-                <div>
-                  <label className="field-label" htmlFor="swap-offer-ada">
-                    Offer (ADA)
-                  </label>
-                  <input
-                    id="swap-offer-ada"
-                    className="text-input"
-                    inputMode="decimal"
-                    value={swapOfferAda}
-                    onChange={(e) => setSwapOfferAda(e.target.value)}
-                    placeholder="5"
-                  />
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="swap-min-received">
-                    Minimum Received
-                  </label>
-                  <input
-                    id="swap-min-received"
-                    className="text-input"
-                    inputMode="numeric"
-                    value={swapMinReceived}
-                    onChange={(e) => setSwapMinReceived(e.target.value)}
-                    placeholder="10"
-                  />
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="swap-expiry">
-                    Expiry (minutes)
-                  </label>
-                  <input
-                    id="swap-expiry"
-                    className="text-input"
-                    inputMode="numeric"
-                    value={swapExpiryMins}
-                    onChange={(e) => setSwapExpiryMins(e.target.value)}
-                    placeholder="30"
-                  />
-                </div>
-              </div>
-
-              <div className="swap-grid" style={{ marginTop: 4 }}>
-                <div>
-                  <label className="field-label" htmlFor="swap-policy">
-                    Wanted Token Policy ID (56 hex chars)
-                  </label>
-                  <input
-                    id="swap-policy"
-                    className="text-input mono-input"
-                    value={swapPolicyId}
-                    onChange={(e) => setSwapPolicyId(e.target.value)}
-                    placeholder="56-char hex policy ID"
-                  />
-                </div>
-                <div>
-                  <label className="field-label" htmlFor="swap-asset-name">
-                    Wanted Token Name
-                  </label>
-                  <input
-                    id="swap-asset-name"
-                    className="text-input"
-                    value={swapAssetName}
-                    onChange={(e) => setSwapAssetName(e.target.value)}
-                    placeholder="CETUSD"
-                  />
-                </div>
-              </div>
-
-              <div className="actions">
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={
-                    !blockfrostKey || busy !== null || signingProgress !== null
-                  }
-                >
-                  {busy ?? "Review Swap Order"}
-                </button>
-              </div>
-            </form>
-
-            <div className="divider" />
-            <h4>Orders</h4>
-            {Object.values(trackedOrders).length === 0 ? (
-              <p className="small-note">
-                No orders yet. Create a swap order above and run{" "}
-                <code>just solver</code> to fill it with CETUSD.
-              </p>
-            ) : (
-              Object.values(trackedOrders).map((ord) => {
-                const tokenLabel = hexToAsciiLabel(ord.wantedNameHex);
-                const statusClass =
-                  ord.status === "open"
-                    ? "pill-accent"
-                    : ord.status === "filled"
-                      ? "pill-ok"
-                      : "pill-muted";
-                return (
-                  <div key={ord.ref} className="order-row">
-                    <div>
-                      <strong>
-                        {formatAda(ord.offeredLovelace)} → ≥{" "}
-                        {ord.minAmount.toLocaleString()} {tokenLabel}
-                      </strong>
-                      <div className="small-note" style={{ marginTop: 2 }}>
-                        Source:{" "}
-                        {ord.from === "protected"
-                          ? "Protected (PQ)"
-                          : "Everyday"}{" "}
-                        · Expires: {new Date(ord.deadline).toLocaleTimeString()} ·{" "}
-                        <a
-                          href={`https://preprod.cardanoscan.io/transaction/${ord.txHash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {ord.txHash.slice(0, 12)}…
-                        </a>
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span className={`pill ${statusClass}`}>
-                        {ord.status.charAt(0).toUpperCase() + ord.status.slice(1)}
-                      </span>
-                      {ord.status === "open" && ord.openOrder && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          disabled={busy !== null || signingProgress !== null}
-                          onClick={() => handlePrepareCancelOrder(ord)}
-                        >
-                          Cancel
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </section>
-              </div>
-            )}
-
-            {walletTab === "streams" && (
-              <div className="wa-pane">
-                <div className="wa-pane-head">
-                  <div>
-                    <h2>Streams</h2>
-                    <p>Vesting and payroll.</p>
-                  </div>
-                </div>
-                <section className="card" aria-label="Streams">
-              <div className="balance-header">
-                <div>
-                  <h3>Create stream</h3>
-                  <p className="small-note" style={{ marginTop: 2 }}>
-                    Linear vesting. Claim or reclaim when ready.
-                  </p>
-                </div>
-              </div>
-
-              <form onSubmit={handlePrepareCreateStream}>
-                <div className="swap-grid">
-                  <div>
-                    <label className="field-label" htmlFor="stream-from">
-                      From Balance
-                    </label>
-                    <select
-                      id="stream-from"
-                      className="text-input"
-                      value={streamFrom}
-                      onChange={(e) =>
-                        setStreamFrom(e.target.value as BalanceChoice)
-                      }
-                    >
-                      <option value="everyday">Everyday (not quantum-safe)</option>
-                      <option value="protected" disabled={!protectedAddress}>
-                        Protected{protectedAddress ? "" : " (not set up)"}
-                      </option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="stream-recipient">
-                      Beneficiary (addr_test1…, $handle, or "protected")
-                    </label>
-                    <input
-                      id="stream-recipient"
-                      className="text-input mono-input"
-                      value={streamRecipient}
-                      onChange={(e) => setStreamRecipient(e.target.value)}
-                      placeholder="addr_test1... or protected"
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="stream-amount">
-                      Total Amount (ADA)
-                    </label>
-                    <input
-                      id="stream-amount"
-                      className="text-input"
-                      inputMode="decimal"
-                      value={streamAmountAda}
-                      onChange={(e) => setStreamAmountAda(e.target.value)}
-                      placeholder="10"
-                    />
-                  </div>
-                </div>
-
-                <div className="swap-grid" style={{ marginTop: 4 }}>
-                  <div>
-                    <label className="field-label" htmlFor="stream-start">
-                      Start Time (UTC)
-                    </label>
-                    <input
-                      id="stream-start"
-                      type="datetime-local"
-                      className="text-input"
-                      value={streamStart}
-                      onChange={(e) => setStreamStart(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="stream-end">
-                      End Time (UTC)
-                    </label>
-                    <input
-                      id="stream-end"
-                      type="datetime-local"
-                      className="text-input"
-                      value={streamEnd}
-                      onChange={(e) => setStreamEnd(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <div className="actions">
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={
-                      !blockfrostKey || busy !== null || signingProgress !== null
-                    }
-                  >
-                    {busy ?? "Review Stream"}
-                  </button>
-                </div>
-              </form>
-
-              <div className="divider" />
-              <h4>Payroll</h4>
-              <p className="small-note" style={{ marginTop: 2 }}>
-                Rows: <code>address, amountADA, startISO, endISO</code>
-              </p>
-              <textarea
-                className="code-input"
-                placeholder="addr_test1..., 50, 2026-12-12T00:00Z, 2027-03-12T00:00Z"
-                value={payrollInput}
-                onChange={(e) => setPayrollInput(e.target.value)}
-                style={{ marginTop: 8 }}
-              />
-              <div className="actions">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={handleReviewPayroll}
-                >
-                  Review Payroll Rows
-                </button>
-              </div>
-              {payrollRows.length > 0 && (
-                <div style={{ marginTop: 10 }}>
-                  <p className="small-note">
-                    <strong>{payrollRows.length} stream(s)</strong> · Total:{" "}
-                    <strong>
-                      {formatAda(
-                        payrollRows.reduce((acc, r) => acc + r.lovelace, 0n),
-                      )}
-                    </strong>
-                  </p>
-                  {payrollRows.map((row, idx) => (
-                    <div key={idx} className="order-row">
+                {incomingPayReq && (
+                  <section className="wa-pay-incoming" aria-label="Incoming Payment Request">
+                    <div className="wa-pay-incoming-head">
                       <div>
-                        <strong>
-                          #{idx + 1}: {formatAda(row.lovelace)} →{" "}
-                          {row.address.slice(0, 18)}…
-                        </strong>
-                        <div className="small-note" style={{ marginTop: 2 }}>
-                          {new Date(row.startMs).toLocaleString()} →{" "}
-                          {new Date(row.endMs).toLocaleString()}
-                        </div>
+                        <h3>Incoming request</h3>
+                        <p>CIP-20 ref {shortAddr(incomingPayReq.ref, 8, 6)}</p>
                       </div>
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
+                        className="btn btn-sm"
+                        onClick={() => setIncomingPayReq(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <dl className="wa-confirm-list">
+                      <div>
+                        <dt>Amount</dt>
+                        <dd>
+                          {incomingPayReq.asset === "lovelace"
+                            ? formatAda(BigInt(incomingPayReq.amount))
+                            : `${incomingPayReq.amount} token`}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>To</dt>
+                        <dd>
+                          <code title={incomingPayReq.recipient}>
+                            {shortAddr(incomingPayReq.recipient)}
+                          </code>
+                        </dd>
+                      </div>
+                      {incomingPayReq.note ? (
+                        <div>
+                          <dt>Note</dt>
+                          <dd>{incomingPayReq.note}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                    <div className="wa-sheet-actions">
+                      <button
+                        className="btn btn-primary"
                         disabled={
                           !blockfrostKey ||
-                          busy !== null ||
+                          !protectedAddress ||
                           signingProgress !== null
                         }
-                        onClick={() => handlePreparePayrollRow(idx)}
+                        onClick={() => void handlePayIncomingRequest("protected")}
                       >
-                        Create Stream #{idx + 1}
+                        Pay from Protected
                       </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {(() => {
-                const myHashes = new Set<string>([
-                  deserializeAddress(session.everydayAddress).pubKeyHash,
-                  session.accounts.pqScriptHash,
-                ]);
-                const nowMs = Date.now();
-                const payingMe = allStreams.filter((s) =>
-                  myHashes.has(s.datum.beneficiary.hash),
-                );
-                const iPay = allStreams.filter((s) =>
-                  myHashes.has(s.datum.locker.hash),
-                );
-
-                return (
-                  <>
-                    <div className="divider" />
-                    <h4>Streams Paying Me ({payingMe.length})</h4>
-                    {payingMe.length === 0 ? (
-                      <p className="small-note">None yet.</p>
-                    ) : (
-                      payingMe.map((s) => {
-                        const ref = `${s.utxo.input.txHash}#${s.utxo.input.outputIndex}`;
-                        const { claimableLovelace, isFullyVested } =
-                          computeStreamClaimable(s, nowMs);
-                        const totalAda =
-                          s.datum.vesting.find((a) => a.policyId === "")
-                            ?.total ?? 0n;
-                        return (
-                          <div key={ref} className="order-row">
-                            <div>
-                              <strong>
-                                Total: {formatAda(totalAda)} · Claimable:{" "}
-                                {formatAda(claimableLovelace)}
-                              </strong>
-                              <div className="small-note" style={{ marginTop: 2 }}>
-                                Beneficiary:{" "}
-                                {s.datum.beneficiary.kind === "script"
-                                  ? "Protected (PQ)"
-                                  : "Everyday"}{" "}
-                                · {new Date(s.datum.startTime).toLocaleDateString()} →{" "}
-                                {new Date(s.datum.endTime).toLocaleDateString()}
-                                {isFullyVested ? " · Fully Vested" : ""}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              disabled={
-                                claimableLovelace <= 0n ||
-                                busy !== null ||
-                                signingProgress !== null
-                              }
-                              onClick={() => handlePrepareClaimStream(s)}
-                            >
-                              Claim
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-
-                    <div className="divider" />
-                    <h4>Streams I Pay ({iPay.length})</h4>
-                    {iPay.length === 0 ? (
-                      <p className="small-note">None yet.</p>
-                    ) : (
-                      iPay.map((s) => {
-                        const ref = `${s.utxo.input.txHash}#${s.utxo.input.outputIndex}`;
-                        const totalAda =
-                          s.datum.vesting.find((a) => a.policyId === "")
-                            ?.total ?? 0n;
-                        const canReclaim = nowMs > s.datum.recoveryTime;
-                        return (
-                          <div key={ref} className="order-row">
-                            <div>
-                              <strong>{formatAda(totalAda)}</strong>
-                              <div className="small-note" style={{ marginTop: 2 }}>
-                                To: {s.datum.beneficiary.kind} (
-                                {s.datum.beneficiary.hash.slice(0, 12)}…) ·{" "}
-                                {new Date(s.datum.startTime).toLocaleDateString()} →{" "}
-                                {new Date(s.datum.endTime).toLocaleDateString()} ·
-                                Recovery:{" "}
-                                {new Date(
-                                  s.datum.recoveryTime,
-                                ).toLocaleDateString()}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              disabled={
-                                !canReclaim ||
-                                busy !== null ||
-                                signingProgress !== null
-                              }
-                              onClick={() => handlePrepareReclaimStream(s)}
-                            >
-                              {canReclaim ? "Reclaim" : "Locked"}
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-                  </>
-                );
-              })()}
-            </section>
-              </div>
-            )}
-
-            {walletTab === "stake" && (
-              <div className="wa-pane">
-                <div className="wa-pane-head">
-                  <div>
-                    <h2>Stake</h2>
-                    <p>Delegate Everyday ADA.</p>
-                  </div>
-                </div>
-                <section className="card" aria-label="Everyday Staking">
-              <div className="balance-header">
-                <div>
-                  <h3>Everyday staking</h3>
-                  <p className="small-note" style={{ marginTop: 2 }}>
-                    Everyday only. Protected untouched.
-                  </p>
-                </div>
-                <button
-                  className="btn btn-sm"
-                  disabled={!blockfrostKey || stakeRefreshing}
-                  onClick={() => void refreshEverydayStakeInfo()}
-                >
-                  {stakeRefreshing ? "Refreshing..." : "Refresh Staking"}
-                </button>
-              </div>
-
-              <div className="kv-list" style={{ marginTop: 12 }}>
-                <div className="kv-row">
-                  <span className="field-label">Everyday Stake Address</span>
-                  <span className="mono-value">
-                    {stakeInfo?.rewardAddress ?? "Connect Blockfrost to load"}
-                  </span>
-                </div>
-                <div className="kv-row">
-                  <span className="field-label">Current Delegation</span>
-                  <strong>
-                    {stakeInfo?.poolId
-                      ? (() => {
-                          const known = PREPROD_STAKE_POOLS.find(
-                            (p) => p.poolId === stakeInfo.poolId,
-                          );
-                          return known
-                            ? `[${known.ticker}] ${known.name} (${stakeInfo.poolId.slice(0, 14)}...)`
-                            : stakeInfo.poolId;
-                        })()
-                      : stakeInfo?.registered
-                        ? "Registered (not delegated)"
-                        : "Not staked yet (first delegation includes refundable 2 ADA deposit)"}
-                  </strong>
-                </div>
-                <div className="kv-row">
-                  <span className="field-label">Withdrawable Rewards</span>
-                  <strong>
-                    {stakeInfo
-                      ? `${formatAda(stakeInfo.withdrawableLovelace)} ADA`
-                      : "—"}
-                  </strong>
-                </div>
-              </div>
-
-              <div className="divider" />
-
-              <div style={{ display: "grid", gap: 10 }}>
-                <div>
-                  <label className="field-label" htmlFor="stake-pool-select">
-                    Choose a Preprod Stake Pool
-                  </label>
-                  <select
-                    id="stake-pool-select"
-                    className="text-input"
-                    value={selectedPoolId}
-                    onChange={(e) => setSelectedPoolId(e.target.value)}
-                  >
-                    {PREPROD_STAKE_POOLS.map((p) => (
-                      <option key={p.poolId} value={p.poolId}>
-                        [{p.ticker}] {p.name} — {p.poolId.slice(0, 16)}...
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="stake-pool-custom">
-                    Or Paste Any Preprod Pool ID (overrides dropdown)
-                  </label>
-                  <input
-                    id="stake-pool-custom"
-                    className="text-input"
-                    value={customPoolInput}
-                    onChange={(e) => setCustomPoolInput(e.target.value)}
-                    placeholder="pool1..."
-                  />
-                </div>
-
-                <div className="actions-row">
-                  <button
-                    className="btn btn-primary"
-                    disabled={!blockfrostKey || busy !== null || signingProgress !== null}
-                    onClick={() =>
-                      void handlePrepareDelegate(
-                        customPoolInput.trim() || selectedPoolId,
-                      )
-                    }
-                  >
-                    Delegate Everyday ADA
-                  </button>
-                  <button
-                    className="btn"
-                    disabled={
-                      !blockfrostKey ||
-                      !stakeInfo ||
-                      stakeInfo.withdrawableLovelace <= 0n ||
-                      busy !== null ||
-                      signingProgress !== null
-                    }
-                    onClick={() => void handlePrepareWithdrawRewards()}
-                  >
-                    Withdraw Rewards
-                  </button>
-                </div>
-              </div>
-            </section>
-              </div>
-            )}
-
-            {walletTab === "pay" && (
-              <div className="wa-pane">
-                <div className="wa-pane-head">
-                  <div>
-                    <h2>Pay</h2>
-                    <p>CIP-20 payment requests.</p>
-                  </div>
-                </div>
-                {/* ---------------- INCOMING PAYMENT REQUEST CARD ---------------- */}
-          {incomingPayReq && (
-            <section className="card" aria-label="Incoming Payment Request">
-              <div className="balance-header">
-                <div>
-                  <h3>Payment Request</h3>
-                  <p className="small-note" style={{ marginTop: 2 }}>
-                    Payment includes CIP-20 metadata (label 674) with reference{" "}
-                    <code>{incomingPayReq.ref.slice(0, 12)}...</code>
-                  </p>
-                </div>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => setIncomingPayReq(null)}
-                >
-                  Dismiss
-                </button>
-              </div>
-              <div className="kv-list" style={{ marginTop: 10 }}>
-                <div className="kv-row">
-                  <span className="field-label">Recipient</span>
-                  <span className="mono-value">{incomingPayReq.recipient}</span>
-                </div>
-                <div className="kv-row">
-                  <span className="field-label">Amount</span>
-                  <strong>
-                    {incomingPayReq.asset === "lovelace"
-                      ? `${formatAda(BigInt(incomingPayReq.amount))} ADA`
-                      : `${incomingPayReq.amount} (${incomingPayReq.asset.slice(0, 16)}...)`}
-                  </strong>
-                </div>
-                {incomingPayReq.note && (
-                  <div className="kv-row">
-                    <span className="field-label">Note</span>
-                    <span>{incomingPayReq.note}</span>
-                  </div>
-                )}
-              </div>
-              <div className="actions-row" style={{ marginTop: 12 }}>
-                <button
-                  className="btn btn-primary"
-                  disabled={!blockfrostKey || !protectedAddress || signingProgress !== null}
-                  onClick={() => void handlePayIncomingRequest("protected")}
-                >
-                  Pay from Protected
-                </button>
-                <button
-                  className="btn"
-                  disabled={!blockfrostKey || signingProgress !== null}
-                  onClick={() => void handlePayIncomingRequest("everyday")}
-                >
-                  Pay from Everyday
-                </button>
-              </div>
-            </section>
-          )}
-
-          {/* ---------------- CREATED PAYMENT REQUESTS LIST ---------------- */}
-          {createdRequests.length > 0 && (
-            <section className="card" aria-label="Payment Requests">
-              <div className="balance-header">
-                <div>
-                  <h3>Payment Requests</h3>
-                  <p className="small-note" style={{ marginTop: 2 }}>
-                    Watches for matching CIP-20 payments.
-                  </p>
-                </div>
-              </div>
-              <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
-                {createdRequests.map((item) => (
-                  <div
-                    key={item.req.ref}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 10,
-                      padding: "8px 10px",
-                      border: "1px solid var(--border)",
-                      borderRadius: 8,
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600 }}>
-                        {item.req.asset === "lovelace"
-                          ? `${formatAda(BigInt(item.req.amount))} ADA`
-                          : `${item.req.amount} token`}{" "}
-                        → {item.target === "protected" ? "Protected" : "Everyday"}
-                        {item.req.note ? ` · ${item.req.note}` : ""}
-                      </div>
-                      <div className="small-note mono-value">
-                        ref: {item.req.ref.slice(0, 16)}...
-                      </div>
-                    </div>
-                    <div className="actions-row">
-                      <span
-                        className="pill"
-                        style={{
-                          background:
-                            item.status.status === "paid"
-                              ? "rgba(34,197,94,0.18)"
-                              : undefined,
-                        }}
-                      >
-                        {item.status.status === "paid" ? "Paid" : "Pending"}
-                      </span>
                       <button
-                        className="btn btn-sm"
-                        onClick={() => void navigator.clipboard.writeText(item.url)}
+                        className="btn"
+                        disabled={!blockfrostKey || signingProgress !== null}
+                        onClick={() => void handlePayIncomingRequest("everyday")}
                       >
-                        Copy Link
-                      </button>
-                      {item.status.status !== "paid" && (
-                        <button
-                          className="btn btn-sm"
-                          disabled={!blockfrostKey || busy !== null}
-                          onClick={() => void handleCheckPaymentRequest(item.req.ref)}
-                        >
-                          Check Status
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* ---------------- CREATE PAYMENT REQUEST MODAL ---------------- */}
-          {requestModalOpen && (
-            <div className="modal-backdrop" role="dialog" aria-modal="true">
-              <div className="modal-card">
-                <div className="balance-header">
-                  <h3>
-                    Request to{" "}
-                    {requestModalOpen.target === "protected" ? "Protected" : "Everyday"}
-                  </h3>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => setRequestModalOpen(null)}
-                  >
-                    Close
-                  </button>
-                </div>
-                <form onSubmit={handleCreatePaymentRequest} style={{ display: "grid", gap: 10, marginTop: 10 }}>
-                  <div>
-                    <label className="field-label" htmlFor="req-amount">
-                      Amount ({reqAssetInput === "lovelace" ? "ADA" : "Token units"})
-                    </label>
-                    <input
-                      id="req-amount"
-                      className="text-input"
-                      value={reqAmountInput}
-                      onChange={(e) => setReqAmountInput(e.target.value)}
-                      placeholder="50"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="req-asset">
-                      Asset (<code>lovelace</code> or policy+name hex)
-                    </label>
-                    <input
-                      id="req-asset"
-                      className="text-input"
-                      value={reqAssetInput}
-                      onChange={(e) => setReqAssetInput(e.target.value)}
-                      placeholder="lovelace"
-                    />
-                  </div>
-                  <div>
-                    <label className="field-label" htmlFor="req-note">
-                      Note (optional)
-                    </label>
-                    <input
-                      id="req-note"
-                      className="text-input"
-                      value={reqNoteInput}
-                      onChange={(e) => setReqNoteInput(e.target.value)}
-                      placeholder="Invoice #42"
-                    />
-                  </div>
-                  <button className="btn btn-primary" type="submit">
-                    Generate Payment Link & QR
-                  </button>
-                </form>
-
-                {activeRequestLink && (
-                  <div style={{ marginTop: 14, textAlign: "center" }}>
-                    <img
-                      src={activeRequestLink.qrDataUrl}
-                      alt="Payment request QR code"
-                      style={{
-                        width: 180,
-                        height: 180,
-                        borderRadius: 8,
-                        background: "#fff",
-                        padding: 6,
-                      }}
-                    />
-                    <div
-                      className="mono-value"
-                      style={{
-                        marginTop: 8,
-                        wordBreak: "break-all",
-                        fontSize: 11,
-                        textAlign: "left",
-                      }}
-                    >
-                      {activeRequestLink.url}
-                    </div>
-                    <div className="actions-row" style={{ marginTop: 8, justifyContent: "center" }}>
-                      <button
-                        className="btn btn-sm btn-primary"
-                        onClick={() =>
-                          void navigator.clipboard.writeText(activeRequestLink.url)
-                        }
-                      >
-                        Copy Payment Link
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-                {!incomingPayReq && createdRequests.length === 0 && !requestModalOpen ? (
-                  <section className="card">
-                    <p className="small-note" style={{ marginTop: 0 }}>
-                      Create a request or open a pay link.
-                    </p>
-                    <div className="actions">
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => {
-                          setActiveRequestLink(null);
-                          setReqAmountInput("50");
-                          setReqAssetInput("lovelace");
-                          setReqNoteInput("");
-                          setRequestModalOpen({
-                            target: "everyday",
-                            recipient: session.everydayAddress,
-                          });
-                        }}
-                      >
-                        New request
+                        Pay from Spending
                       </button>
                     </div>
                   </section>
-                ) : null}
+                )}
+
+                <section className="wa-pay-list" aria-label="Payment Requests">
+                  <div className="wa-pay-list-head">
+                    <h3>Your requests</h3>
+                    <span>{createdRequests.length}</span>
+                  </div>
+                  {createdRequests.length === 0 ? (
+                    <div className="wa-pay-empty">
+                      <strong>No requests yet</strong>
+                      <p>Create one above, then share the link or QR.</p>
+                    </div>
+                  ) : (
+                    <ul className="wa-pay-items">
+                      {createdRequests.map((item) => {
+                        const paid = item.status.status === "paid";
+                        const amountLabel =
+                          item.req.asset === "lovelace"
+                            ? formatAda(BigInt(item.req.amount))
+                            : `${item.req.amount} token`;
+                        return (
+                          <li key={item.req.ref} className="wa-pay-item">
+                            <div className="wa-pay-item-top">
+                              <div className="wa-pay-item-copy">
+                                <strong>
+                                  {amountLabel}
+                                  <span>
+                                    →{" "}
+                                    {item.target === "protected"
+                                      ? "Protected"
+                                      : "Spending"}
+                                  </span>
+                                </strong>
+                                <em>
+                                  {item.req.note
+                                    ? item.req.note
+                                    : `ref ${shortAddr(item.req.ref, 8, 6)}`}
+                                </em>
+                              </div>
+                              <span
+                                className={`wa-pay-status ${paid ? "is-paid" : "is-pending"}`}
+                              >
+                                {paid ? "Paid" : "Pending"}
+                              </span>
+                            </div>
+                            <div className="wa-pay-item-actions">
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  void (async () => {
+                                    const qrDataUrl =
+                                      item.qrDataUrl ||
+                                      (await QRCode.toDataURL(item.url, {
+                                        width: 200,
+                                        margin: 1,
+                                      }));
+                                    setViewRequestQr({
+                                      label: `${amountLabel} → ${item.target === "protected" ? "Protected" : "Spending"}`,
+                                      url: item.url,
+                                      qrDataUrl,
+                                    });
+                                  })();
+                                }}
+                              >
+                                QR
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(item.url);
+                                  pushToast({
+                                    kind: "ok",
+                                    title: "Link copied",
+                                    body: shortAddr(item.req.ref, 8, 6),
+                                  });
+                                }}
+                              >
+                                Copy link
+                              </button>
+                              {!paid && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={
+                                    !blockfrostKey ||
+                                    checkingPayRef === item.req.ref
+                                  }
+                                  onClick={() =>
+                                    void handleCheckPaymentRequest(item.req.ref)
+                                  }
+                                >
+                                  {checkingPayRef === item.req.ref
+                                    ? "Checking…"
+                                    : "Check status"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() =>
+                                  setCreatedRequests((prev) =>
+                                    prev.filter((r) => r.req.ref !== item.req.ref),
+                                  )
+                                }
+                              >
+                                {paid ? "Remove" : "Cancel"}
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
               </div>
             )}
 
@@ -3440,47 +5438,44 @@ export function App() {
                 <div className="wa-pane-head">
                   <div>
                     <h2>Settings</h2>
-                    <p>Network, LLM, and backup.</p>
+                    <p>Backup, keys, and lock</p>
                   </div>
                 </div>
                 <section className="card">
-                  <h3>Blockfrost</h3>
-                  <div className="inline-row">
-                    <input
-                      type="password"
-                      className="text-input mono-input"
-                      placeholder="preprod…"
-                      aria-label="Blockfrost Preprod API Key"
-                      value={blockfrostInput}
-                      onChange={(e) => setBlockfrostInput(e.target.value)}
-                    />
-                    <button type="button" className="btn btn-primary" onClick={handleSaveBlockfrostKey}>
-                      Connect
-                    </button>
-                  </div>
+                  <h3>Network</h3>
+                  <p className="small-note" style={{ marginTop: 0 }}>
+                    {blockfrostKey
+                      ? "Connected to Cardano Preprod."
+                      : "Preprod is offline — start the app with a configured .env.local."}
+                  </p>
                 </section>
                 <section className="card">
-                  <h3>LLM</h3>
+                  <h3>Chrome extension</h3>
                   <p className="small-note" style={{ marginTop: 0 }}>
-                    Optional plain-English intents. Never auto-signs.
+                    Same passkey Spending account as this site. Install the Cetone
+                    extension, keep this page on localhost, then link.
                   </p>
-                  <div className="swap-grid">
-                    <div>
-                      <label className="field-label" htmlFor="llm-api-key">API key</label>
-                      <input id="llm-api-key" type="password" className="text-input mono-input" placeholder="sk-…" value={llmApiKey} onChange={(e) => setLlmApiKey(e.target.value)} />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="llm-model">Model</label>
-                      <input id="llm-model" className="text-input mono-input" value={llmModel} onChange={(e) => setLlmModel(e.target.value)} />
-                    </div>
-                    <div>
-                      <label className="field-label" htmlFor="llm-base-url">Base URL</label>
-                      <input id="llm-base-url" className="text-input mono-input" value={llmBaseUrl} onChange={(e) => setLlmBaseUrl(e.target.value)} />
-                    </div>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void linkChromeExtension()}
+                    >
+                      Link extension
+                    </button>
                   </div>
+                  {extensionSyncNote ? (
+                    <p className="small-note" style={{ marginBottom: 0 }}>
+                      {extensionSyncNote}
+                    </p>
+                  ) : null}
                 </section>
                 <section className="card">
                   <h3>Backup</h3>
+                  <p className="small-note" style={{ marginTop: 0 }}>
+                    Recovery code covers the wallet. Spending phrase is Ed25519
+                    only.
+                  </p>
                   <div className="actions">
                     <button
                       type="button"
@@ -3493,8 +5488,90 @@ export function App() {
                     >
                       Show recovery code
                     </button>
-                    <button type="button" className="btn btn-danger" onClick={handleLockAndWipe}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setRevealEverydayPhrase((v) => !v)}
+                    >
+                      {revealEverydayPhrase
+                        ? "Hide Spending phrase"
+                        : "Show Spending phrase"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={handleLockAndWipe}
+                    >
                       Lock &amp; wipe
+                    </button>
+                  </div>
+                  {revealEverydayPhrase ? (
+                    <>
+                      <div
+                        className="word-grid"
+                        data-testid="everyday-mnemonic"
+                      >
+                        {session.accounts.everydayWords.map((word, idx) => (
+                          <div key={idx} className="word-chip">
+                            <span className="word-idx">{idx + 1}.</span>
+                            {word}
+                          </div>
+                        ))}
+                      </div>
+                      <p className="small-note">
+                        Spending only. Not your Protected seed.
+                      </p>
+                    </>
+                  ) : null}
+                </section>
+                <section className="card">
+                  <h3>Protected keys</h3>
+                  <span className="field-label">Script hash</span>
+                  <div className="wa-key-row">
+                    <code
+                      className="wa-key-snip"
+                      data-testid="pq-script-hash"
+                      title={session.accounts.pqScriptHash}
+                    >
+                      {shortAddr(session.accounts.pqScriptHash, 14, 12)}
+                    </code>
+                    <button
+                      type="button"
+                      className="wa-copy-btn"
+                      onClick={() =>
+                        copyText(
+                          "pq-script",
+                          session.accounts.pqScriptHash,
+                        )
+                      }
+                    >
+                      {copiedKey === "pq-script" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <span className="field-label">SLH-DSA public key</span>
+                  <div className="wa-key-row">
+                    <code
+                      className="wa-key-snip"
+                      data-testid="pq-public-key"
+                      title={session.accounts.pqKeyPair.publicKeyHex}
+                    >
+                      {shortAddr(
+                        session.accounts.pqKeyPair.publicKeyHex,
+                        14,
+                        12,
+                      )}
+                    </code>
+                    <button
+                      type="button"
+                      className="wa-copy-btn"
+                      onClick={() =>
+                        copyText(
+                          "pq-pub",
+                          session.accounts.pqKeyPair.publicKeyHex,
+                        )
+                      }
+                    >
+                      {copiedKey === "pq-pub" ? "Copied" : "Copy"}
                     </button>
                   </div>
                 </section>
@@ -3502,12 +5579,146 @@ export function App() {
             )}
 
             {/* ---- MODAL / CONFIRMATION CARD AREA ---- */}
+          {viewRequestQr && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              onClick={() => setViewRequestQr(null)}
+            >
+              <section
+                className="modal-card wa-sheet"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="wa-sheet-head">
+                  <div>
+                    <h3>Payment QR</h3>
+                    <p className="wa-sheet-sub">{viewRequestQr.label}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setViewRequestQr(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="wa-request-result">
+                  <img src={viewRequestQr.qrDataUrl} alt="Payment request QR" />
+                  <code>{viewRequestQr.url}</code>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(viewRequestQr.url);
+                      pushToast({ kind: "ok", title: "Link copied" });
+                    }}
+                  >
+                    Copy payment link
+                  </button>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {requestModalOpen && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              onClick={() => setRequestModalOpen(null)}
+            >
+              <section
+                className="modal-card wa-sheet"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="wa-sheet-head">
+                  <div>
+                    <h3>
+                      Request to{" "}
+                      {requestModalOpen.target === "protected"
+                        ? "Protected"
+                        : "Spending"}
+                    </h3>
+                    <p className="wa-sheet-sub">
+                      Share a link or QR. ADA stays ADA at that address.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setRequestModalOpen(null)}
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleCreatePaymentRequest}
+                  className="wa-request-form"
+                >
+                  <label className="field-label" htmlFor="req-amount">
+                    Amount ({reqAssetInput === "lovelace" ? "ADA" : "units"})
+                  </label>
+                  <input
+                    id="req-amount"
+                    className="text-input wa-amount-input"
+                    value={reqAmountInput}
+                    onChange={(e) => setReqAmountInput(e.target.value)}
+                    placeholder="50"
+                    required
+                  />
+                  <label className="field-label" htmlFor="req-note">
+                    Note (optional)
+                  </label>
+                  <input
+                    id="req-note"
+                    className="text-input"
+                    value={reqNoteInput}
+                    onChange={(e) => setReqNoteInput(e.target.value)}
+                    placeholder="Invoice #42"
+                  />
+                  <div className="wa-sheet-actions">
+                    <button className="btn btn-primary" type="submit">
+                      Create link &amp; QR
+                    </button>
+                  </div>
+                </form>
+
+                {activeRequestLink && (
+                  <div className="wa-request-result">
+                    <img
+                      src={activeRequestLink.qrDataUrl}
+                      alt="Payment request QR code"
+                    />
+                    <code>{activeRequestLink.url}</code>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() =>
+                        void navigator.clipboard.writeText(activeRequestLink.url)
+                      }
+                    >
+                      Copy payment link
+                    </button>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
           {modal?.kind === "receive" && (
-            <section className="card">
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              onClick={() => setModal(null)}
+            >
+            <section className="modal-card" onClick={(e) => e.stopPropagation()}>
               <h3>
                 Receive to{" "}
                 {modal.balance === "everyday"
-                  ? "Everyday (not quantum-safe)"
+                  ? "Spending"
                   : "Protected"}
               </h3>
               <p className="subtitle">
@@ -3549,215 +5760,869 @@ export function App() {
                 </button>
               </div>
             </section>
+            </div>
           )}
 
           {(modal?.kind === "send" ||
             modal?.kind === "move-to-protected" ||
             modal?.kind === "move-to-everyday") && (
-            <section className="card">
-              <h3>
-                {modal.kind === "move-to-protected"
-                  ? "Move to Protected"
-                  : modal.kind === "move-to-everyday"
-                    ? "Move to Everyday"
-                    : modal.balance === "everyday"
-                      ? "Send from Everyday"
-                      : "Send from Protected"}
-              </h3>
-              <p className="subtitle">
-                {modal.kind === "move-to-protected"
-                  ? "Move ADA into Protected."
-                  : modal.kind === "move-to-everyday"
-                    ? "Move ADA back to Everyday."
-                    : "Review before signing."}
-              </p>
-
-              {modal.kind === "send" && (
-                <>
-                  <label className="field-label" htmlFor="send-recipient">
-                    Recipient Address (Preprod) or $handle
-                  </label>
-                  <input
-                    id="send-recipient"
-                    className="text-input mono-input"
-                    placeholder="addr_test1... or $test"
-                    value={recipientInput}
-                    onChange={(e) => setRecipientInput(e.target.value)}
-                  />
-                </>
-              )}
-
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              onClick={() => {
+                if (busy === null) setModal(null);
+              }}
+            >
+            <section className="modal-card wa-sheet" onClick={(e) => e.stopPropagation()}>
               {(() => {
-                const sourceTokens =
+                const isMove = modal.kind !== "send";
+                const fromLabel =
                   modal.kind === "move-to-protected" ||
                   (modal.kind === "send" && modal.balance === "everyday")
+                    ? "Spending"
+                    : "Protected";
+                const toLabel =
+                  modal.kind === "move-to-protected"
+                    ? "Protected"
+                    : modal.kind === "move-to-everyday"
+                      ? "Spending"
+                      : "Recipient";
+                const spendable =
+                  fromLabel === "Protected" && protectedBalance
+                    ? protectedSpendableLovelace(protectedBalance)
+                    : everydayLovelace ?? 0n;
+                const sourceTokens =
+                  fromLabel === "Spending"
                     ? formatNativeTokens(everydayAssets)
                     : formatNativeTokens(protectedBalance?.assets ?? []).filter(
                         (t) => t.name !== "CETONE",
                       );
                 return (
                   <>
-                    <label className="field-label" htmlFor="send-asset">
-                      Asset
-                    </label>
-                    <select
-                      id="send-asset"
-                      className="text-input"
-                      value={selectedAssetUnit}
-                      onChange={(e) => setSelectedAssetUnit(e.target.value)}
-                    >
-                      <option value="lovelace">ADA</option>
-                      {sourceTokens.map((tok) => (
-                        <option key={tok.unit} value={tok.unit}>
-                          {tok.name} (avail: {tok.qty.toLocaleString()} ·{" "}
-                          {tok.policyId.slice(0, 10)}…)
-                        </option>
-                      ))}
-                    </select>
+                    <div className="wa-sheet-head">
+                      <h3>
+                        {modal.kind === "move-to-protected"
+                          ? "Move to Protected"
+                          : modal.kind === "move-to-everyday"
+                            ? "Move to Spending"
+                            : fromLabel === "Spending"
+                              ? "Send from Spending"
+                              : "Send from Protected"}
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setModal(null)}
+                        disabled={busy !== null}
+                      >
+                        Close
+                      </button>
+                    </div>
+
+                    {isMove && (
+                      <div className="wa-move-route" aria-hidden="true">
+                        <div>
+                          <span>From</span>
+                          <strong>{fromLabel}</strong>
+                        </div>
+                        <span className="wa-move-arrow">→</span>
+                        <div>
+                          <span>To</span>
+                          <strong>{toLabel}</strong>
+                        </div>
+                      </div>
+                    )}
+
+                    {modal.kind === "send" && (
+                      <>
+                        <label className="field-label" htmlFor="send-recipient">
+                          Recipient
+                        </label>
+                        <input
+                          id="send-recipient"
+                          className="text-input mono-input"
+                          placeholder="addr_test1… or $handle"
+                          value={recipientInput}
+                          onChange={(e) => setRecipientInput(e.target.value)}
+                        />
+                      </>
+                    )}
+
+                    {sourceTokens.length > 0 && (
+                      <>
+                        <label className="field-label" htmlFor="send-asset">
+                          Asset
+                        </label>
+                        <select
+                          id="send-asset"
+                          className="text-input"
+                          value={selectedAssetUnit}
+                          onChange={(e) => setSelectedAssetUnit(e.target.value)}
+                        >
+                          <option value="lovelace">ADA</option>
+                          {sourceTokens.map((tok) => (
+                            <option key={tok.unit} value={tok.unit}>
+                              {tok.name} · {tok.qty.toLocaleString()}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    )}
+
+                    {selectedAssetUnit === "lovelace" ? (
+                      <>
+                        <div className="wa-amount-label">
+                          <label className="field-label" htmlFor="send-amount">
+                            Amount
+                          </label>
+                          <button
+                            type="button"
+                            className="wa-max-btn"
+                            disabled={spendable <= 0n}
+                            onClick={() =>
+                              setAmountInput(
+                                (Number(spendable) / 1_000_000).toString(),
+                              )
+                            }
+                          >
+                            Max {formatAda(spendable)}
+                          </button>
+                        </div>
+                        <input
+                          id="send-amount"
+                          className="text-input wa-amount-input"
+                          placeholder="0.00"
+                          inputMode="decimal"
+                          value={amountInput}
+                          onChange={(e) => setAmountInput(e.target.value)}
+                        />
+                        {(fromLabel === "Protected" ||
+                          modal.kind === "move-to-protected") && (
+                          <div
+                            className={`wa-vault-note ${
+                              fromLabel === "Protected" ? "is-warn" : ""
+                            }`}
+                            role="note"
+                          >
+                            <strong>2 ADA vault floor</strong>
+                            <p>
+                              {fromLabel === "Protected"
+                                ? `Protected must keep ${formatAda(MIN_PROTECTED_VAULT_LOVELACE)} with the vault NFT. Fee is paid from Spending.`
+                                : `Protected always keeps ${formatAda(MIN_PROTECTED_VAULT_LOVELACE)} with the vault NFT. Your deposit stays ADA.`}
+                            </p>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <label className="field-label" htmlFor="send-token-qty">
+                          Token amount
+                        </label>
+                        <input
+                          id="send-token-qty"
+                          className="text-input"
+                          placeholder="10"
+                          inputMode="numeric"
+                          value={tokenQtyInput}
+                          onChange={(e) => setTokenQtyInput(e.target.value)}
+                        />
+                        <p className="wa-sheet-hint">
+                          Includes 2 ADA min-UTxO with the token output.
+                        </p>
+                      </>
+                    )}
+
+                    <div className="wa-sheet-actions">
+                      <button
+                        className="btn btn-primary"
+                        onClick={handlePrepareTransfer}
+                        disabled={
+                          busy !== null ||
+                          signingProgress !== null ||
+                          (selectedAssetUnit === "lovelace"
+                            ? !amountInput.trim()
+                            : !tokenQtyInput.trim())
+                        }
+                      >
+                        {busy ?? "Review"}
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => setModal(null)}
+                        disabled={busy !== null}
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </>
                 );
               })()}
-
-              {selectedAssetUnit === "lovelace" ? (
-                <>
-                  <label className="field-label" htmlFor="send-amount">
-                    Amount (ADA)
-                  </label>
-                  <input
-                    id="send-amount"
-                    className="text-input"
-                    placeholder="5"
-                    inputMode="decimal"
-                    value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
-                  />
-                </>
-              ) : (
-                <>
-                  <label className="field-label" htmlFor="send-token-qty">
-                    Token Amount
-                  </label>
-                  <input
-                    id="send-token-qty"
-                    className="text-input"
-                    placeholder="10"
-                    inputMode="numeric"
-                    value={tokenQtyInput}
-                    onChange={(e) => setTokenQtyInput(e.target.value)}
-                  />
-                  <p className="small-note">
-                    Includes <strong>2.000000 ADA</strong> minimum UTxO ADA carried with the token output.
-                  </p>
-                </>
-              )}
-
-              <div className="actions">
-                <button
-                  className="btn btn-primary"
-                  onClick={handlePrepareTransfer}
-                  disabled={busy !== null || signingProgress !== null}
-                >
-                  {busy ?? "Review Transaction"}
-                </button>
-                <button
-                  className="btn"
-                  onClick={() => setModal(null)}
-                  disabled={busy !== null}
-                >
-                  Cancel
-                </button>
-              </div>
             </section>
+            </div>
+          )}
+
+          {detailSheet && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Details"
+              onClick={() => setDetailSheet(null)}
+            >
+              <section
+                className="modal-card wa-sheet"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {detailSheet.kind === "holding" ? (
+                  (() => {
+                    const h = detailSheet.holding;
+                    const assetNameHex = h.unit.slice(56);
+                    const accountName =
+                      h.account === "protected" ? "Protected" : "Spending";
+                    const isVault = h.name === "Protected vault";
+                    return (
+                      <>
+                        <div className="wa-sheet-head">
+                          <div>
+                            <h3>{h.name}</h3>
+                            <p className="wa-sheet-sub">
+                              {h.kind === "nft" ? "NFT" : "Token"} ·{" "}
+                              {accountName}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setDetailSheet(null)}
+                          >
+                            Close
+                          </button>
+                        </div>
+                        <div className="wa-confirm-hero">
+                          <span>{h.kind === "nft" ? "Supply held" : "Balance"}</span>
+                          <strong>{h.displayQty}</strong>
+                        </div>
+                        {isVault ? (
+                          <p className="wa-sheet-hint">
+                            This NFT is your Protected vault key. It was minted
+                            when you set up Protected and stays with that wallet
+                            — it is not a collectible you trade.
+                          </p>
+                        ) : null}
+                        <dl className="wa-confirm-list">
+                          <div>
+                            <dt>Wallet</dt>
+                            <dd>{accountName}</dd>
+                          </div>
+                          <div>
+                            <dt>Type</dt>
+                            <dd>
+                              {h.kind === "nft"
+                                ? isVault
+                                  ? "Vault NFT"
+                                  : "NFT (qty 1)"
+                                : "Fungible token"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Fingerprint / unit</dt>
+                            <dd className="wa-copy-dd">
+                              <code title={h.unit}>
+                                {shortAddr(h.unit, 14, 12)}
+                              </code>
+                              <button
+                                type="button"
+                                className="wa-copy-btn"
+                                onClick={() => copyText("asset-unit", h.unit)}
+                              >
+                                {copiedKey === "asset-unit" ? "Copied" : "Copy"}
+                              </button>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Policy ID</dt>
+                            <dd className="wa-copy-dd">
+                              <code title={h.policyId}>
+                                {shortAddr(h.policyId, 12, 10)}
+                              </code>
+                              <button
+                                type="button"
+                                className="wa-copy-btn"
+                                onClick={() =>
+                                  copyText("asset-policy", h.policyId)
+                                }
+                              >
+                                {copiedKey === "asset-policy"
+                                  ? "Copied"
+                                  : "Copy"}
+                              </button>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Asset name</dt>
+                            <dd className="wa-copy-dd">
+                              <code title={assetNameHex || "(empty)"}>
+                                {assetNameHex
+                                  ? `${hexToAsciiLabel(assetNameHex)} · ${shortAddr(assetNameHex, 10, 8)}`
+                                  : "(empty)"}
+                              </code>
+                              {assetNameHex ? (
+                                <button
+                                  type="button"
+                                  className="wa-copy-btn"
+                                  onClick={() =>
+                                    copyText("asset-name", assetNameHex)
+                                  }
+                                >
+                                  {copiedKey === "asset-name"
+                                    ? "Copied"
+                                    : "Copy"}
+                                </button>
+                              ) : null}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Quantity</dt>
+                            <dd>{h.qty.toLocaleString()}</dd>
+                          </div>
+                        </dl>
+                        <div className="wa-sheet-actions">
+                          <a
+                            className="btn btn-primary"
+                            href={`https://preprod.cardanoscan.io/token/${h.unit}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            View asset
+                          </a>
+                          <a
+                            className="btn"
+                            href={`https://preprod.cardanoscan.io/tokenPolicy/${h.policyId}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            View policy
+                          </a>
+                        </div>
+                      </>
+                    );
+                  })()
+                ) : detailSheet.kind === "activity" ? (
+                  <>
+                    <div className="wa-sheet-head">
+                      <div>
+                        <h3>{detailSheet.item.title}</h3>
+                        <p className="wa-sheet-sub">
+                          {detailSheet.item.subtitle ??
+                            new Date(detailSheet.item.at).toLocaleString()}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setDetailSheet(null)}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    {detailSheet.item.secondaryAmount ? (
+                      <div className="wa-confirm-swap">
+                        <div className="wa-confirm-swap-leg">
+                          <span>From</span>
+                          <strong>{detailSheet.item.amount}</strong>
+                        </div>
+                        <div
+                          className="wa-confirm-swap-arrow"
+                          aria-hidden="true"
+                        >
+                          →
+                        </div>
+                        <div className="wa-confirm-swap-leg is-out">
+                          <span>To</span>
+                          <strong>{detailSheet.item.secondaryAmount}</strong>
+                        </div>
+                      </div>
+                    ) : detailSheet.item.amount ? (
+                      <div className="wa-confirm-hero">
+                        <span>Amount</span>
+                        <strong>{detailSheet.item.amount}</strong>
+                      </div>
+                    ) : null}
+                    <dl className="wa-confirm-list">
+                      <div>
+                        <dt>When</dt>
+                        <dd>
+                          {new Date(detailSheet.item.at).toLocaleString()}
+                        </dd>
+                      </div>
+                      {(detailSheet.item.meta ?? []).map((row) => (
+                        <div key={`${row.label}-${row.value}`}>
+                          <dt>{row.label}</dt>
+                          <dd>{row.value}</dd>
+                        </div>
+                      ))}
+                      <div>
+                        <dt>Tx hash</dt>
+                        <dd>
+                          <code title={detailSheet.item.txHash}>
+                            {shortAddr(detailSheet.item.txHash, 14, 12)}
+                          </code>
+                        </dd>
+                      </div>
+                    </dl>
+                    <div className="wa-sheet-actions">
+                      <a
+                        className="btn btn-primary"
+                        href={`https://preprod.cardanoscan.io/transaction/${detailSheet.item.txHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        View on explorer
+                      </a>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          copyText("tx-hash", detailSheet.item.txHash)
+                        }
+                      >
+                        {copiedKey === "tx-hash" ? "Copied" : "Copy hash"}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  (() => {
+                    const ord = detailSheet.order;
+                    const wanted = swapWantedDisplay(
+                      ord.wantedPolicy,
+                      ord.wantedNameHex,
+                      ord.minAmount,
+                    );
+                    return (
+                      <>
+                        <div className="wa-sheet-head">
+                          <div>
+                            <h3>Swap order</h3>
+                            <p className="wa-sheet-sub">
+                              Status · {ord.status}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setDetailSheet(null)}
+                          >
+                            Close
+                          </button>
+                        </div>
+                        <div className="wa-confirm-swap">
+                          <div className="wa-confirm-swap-leg">
+                            <span>You pay</span>
+                            <strong>{formatAda(ord.offeredLovelace)}</strong>
+                          </div>
+                          <div
+                            className="wa-confirm-swap-arrow"
+                            aria-hidden="true"
+                          >
+                            →
+                          </div>
+                          <div className="wa-confirm-swap-leg is-out">
+                            <span>You get ~</span>
+                            <strong>{wanted.formatted}</strong>
+                          </div>
+                        </div>
+                        <dl className="wa-confirm-list">
+                          <div>
+                            <dt>From</dt>
+                            <dd>
+                              {ord.from === "protected"
+                                ? "Protected"
+                                : "Spending"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Pair</dt>
+                            <dd>ADA → {wanted.ticker}</dd>
+                          </div>
+                          <div>
+                            <dt>Expires</dt>
+                            <dd>
+                              {new Date(ord.deadline).toLocaleString()}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Tx hash</dt>
+                            <dd>
+                              <code title={ord.txHash}>
+                                {shortAddr(ord.txHash, 14, 12)}
+                              </code>
+                            </dd>
+                          </div>
+                        </dl>
+                        <div className="wa-sheet-actions">
+                          <a
+                            className="btn btn-primary"
+                            href={`https://preprod.cardanoscan.io/transaction/${ord.txHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            View on explorer
+                          </a>
+                          {ord.status === "open" && ord.openOrder ? (
+                            <button
+                              type="button"
+                              className="btn btn-danger"
+                              disabled={
+                                busy !== null || signingProgress !== null
+                              }
+                              onClick={() => {
+                                setDetailSheet(null);
+                                void handlePrepareCancelOrder(ord);
+                              }}
+                            >
+                              Cancel order
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => setDetailSheet(null)}
+                            >
+                              Close
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()
+                )}
+              </section>
+            </div>
           )}
 
           {/* Confirmation Card BEFORE EVERY transfer signature */}
           {modal?.kind === "confirm-transfer" && (
-            <section className="card card-protected" role="region" aria-label="Confirm Transaction">
-              <h3>Confirm {modal.prepared.actionLabel}</h3>
-              <p className="subtitle">
-                {modal.prepared.kind === "protected"
-                  ? "SLH-DSA sign · Everyday pays the fee."
-                  : "Everyday Ed25519 sign."}
-              </p>
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Confirm Transaction"
+              onClick={() => {
+                if (signingProgress === null) setModal(null);
+              }}
+            >
+            <section
+              className="modal-card wa-sheet"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {(() => {
+                const p = modal.prepared;
+                const order = modal.orderAction;
+                const isSwapCreate = order?.kind === "create-dex-swap";
+                const isSwapCancel = order?.kind === "cancel-order";
+                const involvesProtected =
+                  p.kind === "protected" ||
+                  /protected/i.test(p.actionLabel) ||
+                  /protected/i.test(p.balanceLabel) ||
+                  (protectedAddress !== null &&
+                    p.recipient === protectedAddress);
+                const leavingProtected = p.kind === "protected";
 
-              <table className="confirm-table">
-                <tbody>
-                  <tr>
-                    <th>Balance</th>
-                    <td>
-                      <span
-                        className={`pill ${
-                          modal.prepared.kind === "protected"
-                            ? "pill-accent"
-                            : "pill-warn"
-                        }`}
+                let swapWantedLabel = PREPROD_MARKET_TOKEN_NAME;
+                let swapWantedFormatted = "";
+                let swapRateLabelConfirm = "";
+                let swapVenueLabel = "";
+                if (isSwapCreate) {
+                  swapWantedLabel = order.wantedTicker;
+                  swapWantedFormatted = `${formatDexAmount(
+                    order.minAmount,
+                    order.wantedDecimals,
+                  )} ${order.wantedTicker}`;
+                  const adaNum = Number(order.offeredLovelace) / 1_000_000;
+                  const outNum =
+                    Number(order.expectedOut) / 10 ** order.wantedDecimals;
+                  if (adaNum > 0 && Number.isFinite(outNum)) {
+                    const perAda = outNum / adaNum;
+                    swapRateLabelConfirm = `1 ADA → ~${perAda.toFixed(perAda >= 1 ? 2 : 4)} ${swapWantedLabel}`;
+                  }
+                  swapVenueLabel = order.venueLabel;
+                }
+
+                return (
+                  <>
+                    <div className="wa-sheet-head">
+                      <div>
+                        <h3>
+                          {isSwapCreate
+                            ? "Confirm swap"
+                            : isSwapCancel
+                              ? "Cancel swap order"
+                              : `Confirm ${p.actionLabel}`}
+                        </h3>
+                        <p className="wa-sheet-sub">
+                          {isSwapCreate
+                            ? `${swapVenueLabel} · Spending · Minswap batcher fills`
+                            : p.kind === "protected"
+                              ? "Signs with SLH-DSA. Fee from Spending."
+                              : "Signs with Spending."}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setModal(null)}
+                        disabled={signingProgress !== null}
                       >
-                        {modal.prepared.balanceLabel}
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <th>Recipient</th>
-                    <td className="mono" data-testid="confirm-recipient">
-                      {modal.resolvedHandle && (
-                        <div style={{ marginBottom: 6 }}>
-                          <span className="pill pill-accent">
-                            Resolved {modal.resolvedHandle} on Preprod
-                          </span>
-                        </div>
-                      )}
-                      {modal.prepared.recipient}
-                    </td>
-                  </tr>
-                  {modal.prepared.extraAssets &&
-                    modal.prepared.extraAssets.length > 0 && (
-                      <tr>
-                        <th>Token(s)</th>
-                        <td>
-                          {formatNativeTokens(modal.prepared.extraAssets).map(
-                            (tok) => (
-                              <div key={tok.unit}>
-                                {tok.qty.toLocaleString()} {tok.name}{" "}
-                                <span className="small-note mono">
-                                  ({tok.policyId})
-                                </span>
-                              </div>
-                            ),
-                          )}
-                        </td>
-                      </tr>
-                    )}
-                  <tr>
-                    <th>
-                      {modal.prepared.extraAssets &&
-                      modal.prepared.extraAssets.length > 0
-                        ? "Min ADA with Token Output"
-                        : "Amount"}
-                    </th>
-                    <td>{formatAda(modal.prepared.amountLovelace)}</td>
-                  </tr>
-                  <tr>
-                    <th>Exact Network Fee</th>
-                    <td>
-                      {formatAda(modal.prepared.feeLovelace)}{" "}
-                      <span className="small-note">
-                        ({modal.prepared.feeLovelace.toLocaleString()} lovelace ·{" "}
-                        {modal.prepared.sizeBytes.toLocaleString()} bytes)
-                      </span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+                        Close
+                      </button>
+                    </div>
 
-              <div className="actions">
+                    {isSwapCreate ? (
+                      <div className="wa-confirm-swap" data-testid="confirm-amount">
+                        <div className="wa-confirm-swap-leg">
+                          <span>You pay</span>
+                          <strong>{formatAda(order.offeredLovelace)}</strong>
+                        </div>
+                        <div className="wa-confirm-swap-arrow" aria-hidden="true">
+                          →
+                        </div>
+                        <div className="wa-confirm-swap-leg is-out">
+                          <span>You get ~</span>
+                          <strong>{swapWantedFormatted}</strong>
+                        </div>
+                        {swapRateLabelConfirm ? (
+                          <p className="wa-confirm-swap-rate">
+                            {swapRateLabelConfirm}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="wa-confirm-hero">
+                        <span>{isSwapCancel ? "Locked amount" : "Amount"}</span>
+                        <strong data-testid="confirm-amount">
+                          {formatAda(p.amountLovelace)}
+                        </strong>
+                      </div>
+                    )}
+
+                    <dl className="wa-confirm-list">
+                      <div>
+                        <dt>From</dt>
+                        <dd>
+                          <span
+                            className={`pill ${
+                              (isSwapCreate ? order.from : p.kind) ===
+                              "protected"
+                                ? "pill-accent"
+                                : "pill-warn"
+                            }`}
+                          >
+                            {(isSwapCreate ? order.from : p.kind) ===
+                            "protected"
+                              ? "Protected"
+                              : "Spending"}
+                          </span>
+                        </dd>
+                      </div>
+                      {isSwapCreate ? (
+                        <>
+                          <div>
+                            <dt>Pair</dt>
+                            <dd>
+                              ADA → {swapWantedLabel}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Venue</dt>
+                            <dd>{swapVenueLabel}</dd>
+                          </div>
+                          <div>
+                            <dt>Receive ~</dt>
+                            <dd>{swapWantedFormatted}</dd>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div>
+                            <dt>To</dt>
+                            <dd data-testid="confirm-recipient">
+                              {modal.resolvedHandle ? (
+                                <span className="wa-confirm-handle">
+                                  ${modal.resolvedHandle}
+                                </span>
+                              ) : protectedAddress &&
+                                p.recipient === protectedAddress ? (
+                                "Protected"
+                              ) : session &&
+                                p.recipient === session.everydayAddress ? (
+                                "Spending"
+                              ) : isSwapCancel ? (
+                                "Order script"
+                              ) : (
+                                <code title={p.recipient}>
+                                  {shortAddr(p.recipient, 12, 10)}
+                                </code>
+                              )}
+                            </dd>
+                          </div>
+                          {p.extraAssets && p.extraAssets.length > 0 && (
+                            <div>
+                              <dt>Tokens</dt>
+                              <dd>
+                                {formatNativeTokens(p.extraAssets)
+                                  .map(
+                                    (tok) =>
+                                      `${tok.qty.toLocaleString()} ${tok.name}`,
+                                  )
+                                  .join(", ")}
+                              </dd>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <div>
+                        <dt>Network fee</dt>
+                        <dd>
+                          {formatAda(p.feeLovelace)}
+                          <span className="wa-confirm-meta">
+                            {p.sizeBytes.toLocaleString()} B
+                          </span>
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {involvesProtected && !isSwapCreate && (
+                      <div
+                        className={`wa-vault-note ${leavingProtected ? "is-warn" : ""}`}
+                        role="note"
+                      >
+                        <strong>2 ADA vault floor</strong>
+                        <p>
+                          {leavingProtected
+                            ? `Protected must keep ${formatAda(MIN_PROTECTED_VAULT_LOVELACE)} with the vault NFT. Anything below that cannot leave.`
+                            : `Protected always keeps ${formatAda(MIN_PROTECTED_VAULT_LOVELACE)} with the vault NFT. You can move the rest out later.`}
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="wa-sheet-actions">
+                      <button
+                        className="btn btn-primary"
+                        onClick={() =>
+                          handleConfirmAndSignTransfer(p, modal.orderAction)
+                        }
+                        disabled={signingProgress !== null}
+                      >
+                        {isSwapCreate
+                          ? "Confirm swap"
+                          : isSwapCancel
+                            ? "Cancel order"
+                            : "Confirm & Sign"}
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => setModal(null)}
+                        disabled={signingProgress !== null}
+                      >
+                        Back
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+            </section>
+            </div>
+          )}
+
+          {/* One-time "Set up Protected" Confirmation Card (exact fees & deposits FIRST) */}
+          {modal?.kind === "confirm-setup" && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Confirm Protected Setup"
+              onClick={() => {
+                if (signingProgress === null) setModal(null);
+              }}
+            >
+            <section
+              className="modal-card wa-sheet"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="wa-sheet-head">
+                <div>
+                  <h3>Set up Protected</h3>
+                  <p className="wa-sheet-sub">
+                    {modal.prepared.alreadyRegistered
+                      ? "1 transaction · funded from Spending"
+                      : "2 transactions · funded from Spending"}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setModal(null)}
+                  disabled={signingProgress !== null}
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="wa-confirm-hero">
+                <span>Needed from Spending</span>
+                <strong>
+                  {formatAda(modal.prepared.totalRequiredEverydayLovelace)}
+                </strong>
+              </div>
+
+              <dl className="wa-confirm-list">
+                {!modal.prepared.alreadyRegistered ? (
+                  <>
+                    <div>
+                      <dt>Register fee</dt>
+                      <dd>{formatAda(modal.prepared.registerFeeLovelace)}</dd>
+                    </div>
+                    <div>
+                      <dt>Stake deposit</dt>
+                      <dd>
+                        {formatAda(modal.prepared.stakeDepositLovelace)}
+                        <span className="wa-confirm-meta">refundable</span>
+                      </dd>
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <dt>PQ registration</dt>
+                    <dd>Already on Preprod</dd>
+                  </div>
+                )}
+                <div>
+                  <dt>Mint fee</dt>
+                  <dd>{formatAda(modal.prepared.mintFeeLovelace)}</dd>
+                </div>
+                <div>
+                  <dt>Vault deposit</dt>
+                  <dd>
+                    {formatAda(modal.prepared.initialProtectedLovelace)}
+                    <span className="wa-confirm-meta">yours</span>
+                  </dd>
+                </div>
+              </dl>
+
+              <div className="wa-vault-note" role="note">
+                <strong>2 ADA vault floor</strong>
+                <p>
+                  Your deposit stays ADA in Protected. At least{" "}
+                  {formatAda(MIN_PROTECTED_VAULT_LOVELACE)} remains with the
+                  vault NFT whenever you move funds out later.
+                </p>
+              </div>
+
+              <div className="wa-sheet-actions">
                 <button
                   className="btn btn-primary"
-                  onClick={() =>
-                    handleConfirmAndSignTransfer(
-                      modal.prepared,
-                      modal.orderAction,
-                    )
-                  }
+                  onClick={() => handleExecuteSetup(modal.prepared)}
                   disabled={signingProgress !== null}
                 >
                   Confirm &amp; Sign
@@ -3771,93 +6636,7 @@ export function App() {
                 </button>
               </div>
             </section>
-          )}
-
-          {/* One-time "Set up Protected" Confirmation Card (exact fees & deposits FIRST) */}
-          {modal?.kind === "confirm-setup" && (
-            <section className="card card-protected" role="region" aria-label="Confirm Protected Setup">
-              <h3>Set up Protected: exact fees and deposits</h3>
-              <p className="subtitle">
-                One-time setup requires{" "}
-                {modal.prepared.alreadyRegistered
-                  ? "1 transaction (PQ credential already registered)"
-                  : "2 transactions (Cardano Conway requires stake registration before withdraw-0)"}
-                , funded by your Everyday balance.
-              </p>
-
-              <table className="confirm-table">
-                <tbody>
-                  <tr>
-                    <th>From Balance</th>
-                    <td>
-                      <span className="pill pill-warn">
-                        Everyday (not quantum-safe)
-                      </span>
-                    </td>
-                  </tr>
-                  {!modal.prepared.alreadyRegistered ? (
-                    <>
-                      <tr>
-                        <th>Tx 1: Register PQ Credential — Fee</th>
-                        <td>{formatAda(modal.prepared.registerFeeLovelace)}</td>
-                      </tr>
-                      <tr>
-                        <th>Tx 1: Refundable Stake Deposit</th>
-                        <td>{formatAda(modal.prepared.stakeDepositLovelace)}</td>
-                      </tr>
-                    </>
-                  ) : (
-                    <tr>
-                      <th>Tx 1: PQ Credential Registration</th>
-                      <td>Already registered on Preprod (skipped)</td>
-                    </tr>
-                  )}
-                  <tr>
-                    <th>Tx 2: Mint Protected Wallet — Fee</th>
-                    <td>{formatAda(modal.prepared.mintFeeLovelace)}</td>
-                  </tr>
-                  <tr>
-                    <th>Tx 2: Initial Protected Deposit (yours)</th>
-                    <td>
-                      {formatAda(modal.prepared.initialProtectedLovelace)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <th>Total Network Fees</th>
-                    <td>
-                      {formatAda(modal.prepared.totalNetworkFeesLovelace)}
-                    </td>
-                  </tr>
-                  <tr>
-                    <th>Total Refundable Deposits</th>
-                    <td>{formatAda(modal.prepared.totalDepositsLovelace)}</td>
-                  </tr>
-                  <tr className="total-row">
-                    <th>Total Needed from Everyday</th>
-                    <td>
-                      {formatAda(modal.prepared.totalRequiredEverydayLovelace)}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <div className="actions">
-                <button
-                  className="btn btn-primary"
-                  onClick={() => handleExecuteSetup(modal.prepared)}
-                  disabled={signingProgress !== null}
-                >
-                  Confirm &amp; Sign Setup
-                </button>
-                <button
-                  className="btn"
-                  onClick={() => setModal(null)}
-                  disabled={signingProgress !== null}
-                >
-                  Cancel
-                </button>
-              </div>
-            </section>
+            </div>
           )}
 
             {/* ---------------- STAKING CONFIRMATION MODAL ---------------- */}
@@ -3877,7 +6656,7 @@ export function App() {
                 <div className="kv-list" style={{ marginTop: 12 }}>
                   <div className="kv-row">
                     <span className="field-label">Account</span>
-                    <strong>Everyday</strong>
+                    <strong>Spending</strong>
                   </div>
                   <div className="kv-row">
                     <span className="field-label">Action</span>
@@ -3893,20 +6672,23 @@ export function App() {
                     <div className="kv-row">
                       <span className="field-label">Rewards to Withdraw</span>
                       <strong>
-                        {formatAda(pendingStakeAction.withdrawableLovelace)} ADA
+                        {formatAda(pendingStakeAction.withdrawableLovelace)}
                       </strong>
                     </div>
                   )}
                   <div className="kv-row">
                     <span className="field-label">Stake Key Deposit (refundable)</span>
                     <strong>
-                      {formatAda(pendingStakeAction.depositLovelace)} ADA
+                      {formatAda(pendingStakeAction.depositLovelace)}
                     </strong>
                   </div>
                   <div className="kv-row">
                     <span className="field-label">Network Fee</span>
                     <strong>
-                      {formatAda(pendingStakeAction.feeLovelace)} ADA ({pendingStakeAction.sizeBytes} B)
+                      {formatAda(pendingStakeAction.feeLovelace)}
+                      <span className="wa-confirm-meta">
+                        {pendingStakeAction.sizeBytes} B
+                      </span>
                     </strong>
                   </div>
                 </div>

@@ -10,12 +10,7 @@ const CHANNEL_RES = "CETONE_CIP30_RES";
 const CHANNEL_EXT_AUTH = "CETONE_EXT_AUTH";
 const CHANNEL_EXT_AUTH_RES = "CETONE_EXT_AUTH_RES";
 
-// Inject inpage.js into MAIN world
-const script = document.createElement("script");
-script.src = chrome.runtime.getURL("inpage.js");
-script.type = "text/javascript";
-script.onload = () => script.remove();
-(document.head || document.documentElement).appendChild(script);
+// `inpage.js` is injected via the MAIN-world content script in manifest.json.
 
 function isPortClosedError(message: string): boolean {
   return /message port closed|receiving end does not exist/i.test(message);
@@ -93,6 +88,9 @@ window.addEventListener("message", (event) => {
       words: msg.words,
       address: msg.address,
       credentialId: msg.credentialId,
+      pqPublicKeyHex: msg.pqPublicKeyHex,
+      pqSecretKeyHex: msg.pqSecretKeyHex,
+      seedUtxo: msg.seedUtxo,
     })
       .then((response) => {
         const res = response as

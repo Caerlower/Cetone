@@ -10,10 +10,12 @@
     "@meshsdk/core": "2.0.1",
     "@meshsdk/core-cst": "2.0.1",
     "buffer": "^6.0.3",
-    "cetone-off-chain": "file:../off-chain"
+    "cetone-off-chain": "file:../off-chain",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.287",
+    "@types/qrcode": "^1.5.6",
     "esbuild": "^0.25.0",
     "typescript": "^5.9.3"
   }

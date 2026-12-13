@@ -55,21 +55,16 @@
     "scriptAddress": "addr_test1wzmt28gwhwcmu6vf72e46g4xwun8svgzechq4k32zjxqcxcufypqm",
     "scriptHash": "b6b51d0ebbb1be6989f2b35d22a67726783102ce2e0ada2a148c0c1b",
     "solverAddress": "addr_test1qq5xg8azpu66ckmn5e3em0yzjj2ups3jf5tdjsgrwchycqazuxq4rnk86809xw72mvpxv9gxzpj5z26luurmtfmma9us8dxztp",
-    "demoToken": {
-      "name": "CETUSD",
-      "nameHex": "434554555344",
-      "policyId": "8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf",
-      "unit": "8ae31b4f43c7e3438d1253cde4f39e3981effd7c2e5c3d08b42a53bf434554555344",
-      "fixedDemoRate": "1 ADA = 2 CETUSD"
+    "marketToken": {
+      "name": "tUSDM",
+      "nameHex": "0014df10745553444d",
+      "policyId": "16a55b2a349361ff88c03788f93e1e966e5d689605d044fef722ddde",
+      "unit": "16a55b2a349361ff88c03788f93e1e966e5d689605d044fef722ddde0014df10745553444d",
+      "decimals": 6,
+      "faucet": "https://tusdm.moneta.global/",
+      "rateNote": "ADA→tUSDM from live ADA/USD (CoinGecko); claim inventory at Moneta tUSDM airdrop"
     },
     "transactions": {
-      "mintDemoToken": {
-        "txHash": "56e6fbbbd56a169b0ef31e96b893fe26c6f29612f0ef85a228565dd485120e9e",
-        "url": "https://preprod.cardanoscan.io/transaction/56e6fbbbd56a169b0ef31e96b893fe26c6f29612f0ef85a228565dd485120e9e",
-        "sizeBytes": 416,
-        "feeLovelace": "173729",
-        "blockHeight": 5517020
-      },
       "createOrderProtected": {
         "txHash": "f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f",
         "url": "https://preprod.cardanoscan.io/transaction/f9b935c239c9ee8ac75b82c32beb2c355b946e6a30cd0bf92b346bb372cfb29f",

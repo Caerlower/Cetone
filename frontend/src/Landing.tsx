@@ -7,6 +7,8 @@ import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { useEffect, useRef, useState } from "react";
 
+import landingPageShot from "../../landing-page.png";
+
 gsap.registerPlugin(ScrollTrigger);
 
 type LandingProps = {
@@ -144,60 +146,19 @@ export function Landing({ onOpenWallet }: LandingProps) {
           </div>
         </div>
 
-        <div className="mk-preview-wrap" aria-hidden="true">
+        <div className="mk-preview-wrap">
           <div className="mk-preview-stage" ref={stageRef}>
-            <div className="mk-preview mk-preview-app">
-              <aside className="mk-dash-side">
-                <div className="mk-dash-brand">
-                  <span className="mk-dash-mark" />
-                  <span>Cetone</span>
-                </div>
-                <div className="mk-dash-nav">
-                  <span className="is-on">Chat</span>
-                  <span>Balances</span>
-                  <span>Swap</span>
-                  <span>Streams</span>
-                  <span>Stake</span>
-                  <span>Pay</span>
-                  <span>Settings</span>
-                </div>
-                <div className="mk-dash-foot">
-                  <em>Everyday</em>
-                  <strong>12.40 ADA</strong>
-                </div>
-              </aside>
-              <div className="mk-dash-main">
-                <div className="mk-dash-top">
-                  <strong>Chat</strong>
-                  <span className="mk-dash-pill">Confirm before sign</span>
-                </div>
-                <div className="mk-dash-bals">
-                  <div className="mk-dash-bal">
-                    <span>Everyday</span>
-                    <strong>12.40 ADA</strong>
-                  </div>
-                  <div className="mk-dash-bal is-prot">
-                    <span>Protected</span>
-                    <strong>250.00 ADA</strong>
-                  </div>
-                </div>
-                <div className="mk-dash-chat">
-                  <div className="mk-dash-bubble is-user">
-                    Move 50 ADA from Everyday into Protected
-                  </div>
-                  <div className="mk-dash-bubble is-bot">
-                    Ready when you confirm. From Everyday → Protected · 50 ADA
-                  </div>
-                  <div className="mk-dash-confirm">
-                    <p>Confirm and sign</p>
-                    <div>
-                      <span>Cancel</span>
-                      <span className="is-solid">Confirm</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <img
+              className="mk-preview-shot"
+              src={landingPageShot}
+              alt="Cetone wallet chat with a confirmed ADA to USDCx swap and Spending and Protected balances"
+              width={2940}
+              height={1670}
+              sizes="(max-width: 920px) 100vw, 920px"
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+            />
           </div>
         </div>
       </header>

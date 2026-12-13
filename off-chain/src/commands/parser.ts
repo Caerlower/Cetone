@@ -140,7 +140,7 @@ export function parseStrictMinAmount(raw: string): bigint {
   return BigInt(raw);
 }
 
-/** Strictly validate a token ticker/name (e.g. CETUSD). */
+/** Strictly validate a token ticker/name (e.g. tUSDM). */
 export function parseStrictToken(raw: string): string {
   if (!TOKEN_REGEX.test(raw)) {
     throw new CommandParseError(

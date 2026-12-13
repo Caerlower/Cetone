@@ -11,3 +11,5 @@ export * from "./commands/llm.js";
 export * from "./commands/handle.js";
 export * from "./payment_request.js";
 export * from "./staking.js";
+export * from "./preprod_market.js";
+export * from "./dex_swap.js";

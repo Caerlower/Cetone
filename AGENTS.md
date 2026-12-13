@@ -25,13 +25,16 @@ These invariants are what let the components compose. Preserve them in any chang
 ```
 cetone/
 ├── Justfile                    # Top-level task orchestration (build/test/clean)
-├── AGENTS.md / CLAUDE.md       # This guidance
+├── AGENTS.md / CLAUDE.md       # Agent / contributor guidance
 ├── .env                        # Shared connection vars (the .env seam)
 ├── on-chain/                   # Aiken — validators / smart-contract logic (produces the blueprint)
 ├── off-chain/                  # MeshJS — transaction building & submission
+├── frontend/                   # Vite + React — marketing + wallet UI
+├── extension/                  # Chrome MV3 — CIP-30 Spending wallet
 ├── devnet/                     # Yaci DevKit — local throwaway chain
 ├── blueprint/                  # CIP-57 Plutus blueprint (plutus.json lands here after on-chain build)
 ├── spec/                       # Protocol specification (plain Markdown, not executed)
+├── docs/                       # Architecture and design notes
 └── README.md
 ```
 

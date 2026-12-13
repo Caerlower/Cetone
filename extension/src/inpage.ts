@@ -55,6 +55,7 @@ function createEnabledApi() {
     signData: (addr: string, payload: string) =>
       callBackground("signData", [addr, payload]),
     submitTx: (tx: string) => callBackground("submitTx", [tx]),
+    getExtensions: async () => [],
   };
 }
 
@@ -65,10 +66,11 @@ const CETONE_ICON =
   );
 
 const provider = {
-  name: "Cetone Everyday",
+  name: "Cetone",
   icon: CETONE_ICON,
   apiVersion: "0.1.0",
-  enable: async () => {
+  supportedExtensions: [] as Array<{ cip: number }>,
+  enable: async (_extensions?: unknown) => {
     await callBackground("enable");
     return createEnabledApi();
   },

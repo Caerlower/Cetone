@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Cetone Everyday (CIP-30 Preprod)",
-  "version": "0.1.0",
-  "description": "Minimal CIP-30 Chrome extension exposing Cetone's Everyday Cardano Preprod account to dApps.",
+  "name": "Cetone",
+  "version": "0.2.0",
+  "description": "Cetone Spending wallet for Cardano Preprod. CIP-30 dApps, Swap, and payment links.",
   "permissions": ["storage", "windows"],
   "host_permissions": [
     "https://cardano-preprod.blockfrost.io/*"
@@ -12,7 +12,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Cetone Everyday"
+    "default_title": "Cetone"
   },
   "background": {
     "service_worker": "background.js",
@@ -23,6 +23,12 @@
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"],
       "run_at": "document_start"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["inpage.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
   "web_accessible_resources": [

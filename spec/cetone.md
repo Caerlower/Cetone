@@ -49,7 +49,7 @@ Locker and beneficiary may be Everyday keys or Protected PQ credentials.
 
 ## Off-chain
 
-`cetone-off-chain` builds transactions with MeshJS and `@contracts-library/meshjs`, signs Protected spends with a two-pass PQ patcher, and drives Operate UI / CIP-30 Everyday extension.
+`cetone-off-chain` builds transactions with MeshJS and `@contracts-library/meshjs`, signs Protected spends with a two-pass PQ patcher, and drives the web wallet and CIP-30 Spending extension.
 
 ## Invariants
 

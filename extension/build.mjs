@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -9,6 +9,43 @@ mkdirSync(distDir, { recursive: true });
 
 copyFileSync(path.join(__dirname, "manifest.json"), path.join(distDir, "manifest.json"));
 copyFileSync(path.join(__dirname, "popup.html"), path.join(distDir, "popup.html"));
+
+/** Bake Preprod Blockfrost key from env / sibling .env files (same as the web app). */
+function loadBlockfrostKey() {
+  const fromEnv = (
+    process.env.CETONE_BLOCKFROST_PROJECT_ID ||
+    process.env.VITE_BLOCKFROST_PROJECT_ID ||
+    process.env.BLOCKFROST_PROJECT_ID ||
+    ""
+  ).trim();
+  if (fromEnv && !/YourProjectIdHere/i.test(fromEnv)) return fromEnv;
+
+  for (const rel of ["../.env.local", "../.env", "../off-chain/.env"]) {
+    const file = path.join(__dirname, rel);
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, "utf8");
+    for (const key of [
+      "VITE_BLOCKFROST_PROJECT_ID",
+      "BLOCKFROST_PROJECT_ID",
+      "CETONE_BLOCKFROST_PROJECT_ID",
+    ]) {
+      const match = text.match(new RegExp(`^${key}=(.+)$`, "m"));
+      if (!match?.[1]) continue;
+      const value = match[1].trim().replace(/^["']|["']$/g, "");
+      if (value && !/YourProjectIdHere/i.test(value)) return value;
+    }
+  }
+  return "";
+}
+
+const bakedBlockfrostKey = loadBlockfrostKey();
+if (bakedBlockfrostKey) {
+  console.log(`Blockfrost Preprod key baked into extension (${bakedBlockfrostKey.length} chars)`);
+} else {
+  console.warn(
+    "No Blockfrost key found. Set VITE_BLOCKFROST_PROJECT_ID in ../.env.local or CETONE_BLOCKFROST_PROJECT_ID.",
+  );
+}
 
 /** Minimal Node builtin shims for MeshJS in Chrome MV3 service worker. */
 const nodeShimsPlugin = {
@@ -63,6 +100,7 @@ const common = {
   define: {
     global: "globalThis",
     "process.env.NODE_ENV": '"production"',
+    __CETONE_BF_KEY__: JSON.stringify(bakedBlockfrostKey),
   },
 };
 

@@ -338,6 +338,15 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
     expect(
       validateLlmCommandJson({ action: "unknown", reason: "ambiguous" }),
     ).toEqual({ kind: "unknown", reason: "ambiguous" });
+    expect(
+      validateLlmCommandJson({
+        action: "reply",
+        message: "Cetone is a Preprod wallet with Spending and Protected.",
+      }),
+    ).toEqual({
+      kind: "reply",
+      message: "Cetone is a Preprod wallet with Spending and Protected.",
+    });
 
     // Must reject unknown actions, extra keys, mainnet addresses, and non-objects
     for (const bad of [
@@ -346,6 +355,8 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
       "balance",
       { action: "sign" },
       { action: "balance", extra: true },
+      { action: "reply" },
+      { action: "reply", message: "" },
       { action: "send", amountAda: "5", recipient: SAMPLE_MAINNET_ADDR },
       { action: "swap", amountAda: "5", minAmount: 0, token: "CETUSD" },
       { action: "move", amountAda: "5", target: "vault" },
@@ -389,7 +400,13 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
                         durationCount: "2",
                         durationUnit: "weeks",
                       })
-                    : JSON.stringify({ action: "unknown", reason: "unclear" }),
+                    : userMsg.includes("what is")
+                      ? JSON.stringify({
+                          action: "reply",
+                          message:
+                            "Cetone is a Preprod wallet with Spending and a Protected vault.",
+                        })
+                      : JSON.stringify({ action: "unknown", reason: "unclear" }),
               },
             },
           ],
@@ -403,6 +420,8 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
       { apiKey: "sk-test" },
       mockFetch,
     );
+    expect(llmRes.outcome).toBe("command");
+    if (llmRes.outcome !== "command") throw new Error("expected command");
     expect(llmRes.source).toBe("llm");
     expect(llmRes.command).toEqual({
       kind: "swap",
@@ -419,15 +438,31 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
       { apiKey: "sk-test" },
       mockFetch,
     );
+    expect(streamNl.outcome).toBe("command");
+    if (streamNl.outcome !== "command") throw new Error("expected command");
     expect(streamNl.source).toBe("llm");
     expect(streamNl.command.kind).toBe("stream");
     expect(fetchCalls).toBe(2);
+
+    // 2b. Questions become conversational replies
+    const qa = await parseCommandWithOptionalLlm(
+      "what is this?",
+      { apiKey: "sk-test" },
+      mockFetch,
+    );
+    expect(qa).toEqual({
+      outcome: "reply",
+      source: "llm",
+      message:
+        "Cetone is a Preprod wallet with Spending and a Protected vault.",
+    });
+    expect(fetchCalls).toBe(3);
 
     // 3. Without LLM key, natural language fails with strict parser error
     await expect(
       parseCommandWithOptionalLlm("trade 5 ADA for 10 CETUSD", null, mockFetch),
     ).rejects.toThrow(CommandParseError);
-    expect(fetchCalls).toBe(2);
+    expect(fetchCalls).toBe(3);
 
     // 4. Without LLM key, exact grammar still works via strict path
     const strictOnly = await parseCommandWithOptionalLlm(
@@ -435,8 +470,10 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
       null,
       mockFetch,
     );
+    expect(strictOnly.outcome).toBe("command");
+    if (strictOnly.outcome !== "command") throw new Error("expected command");
     expect(strictOnly.source).toBe("strict");
-    expect(fetchCalls).toBe(2);
+    expect(fetchCalls).toBe(3);
 
     // 5. Refuses to send recovery code prefix to LLM
     await expect(
@@ -446,7 +483,7 @@ describe("Strict swap command & optional LLM JSON schema fallback", () => {
         mockFetch,
       ),
     ).rejects.toThrow(/recovery code/i);
-    expect(fetchCalls).toBe(2);
+    expect(fetchCalls).toBe(3);
   });
 
   it("parses request commands (with and without note)", () => {

@@ -5,6 +5,8 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { nodePolyfills } from "vite-plugin-node-polyfills";
 
+import { cetoneSolverPlugin } from "./vite-cetone-solver";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const shimDir = path.resolve(
   __dirname,
@@ -19,6 +21,7 @@ export default defineConfig({
       include: ["buffer", "crypto", "stream", "util", "events", "process"],
       globals: { Buffer: true, process: true },
     }),
+    cetoneSolverPlugin(),
   ],
   resolve: {
     alias: {

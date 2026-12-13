@@ -87,7 +87,9 @@ export type CetoneProvider = IFetcher & ISubmitter;
 export const DEFAULT_WALLET_TOKEN_NAME = "CETONE";
 const WALLET_OUTPUT = "wallet";
 
-const MIN_NFT_UTXO_LOVELACE = 2_000_000n;
+/** ADA that must remain with the Protected wallet NFT (min-UTxO). */
+export const MIN_PROTECTED_VAULT_LOVELACE = 2_000_000n;
+const MIN_NFT_UTXO_LOVELACE = MIN_PROTECTED_VAULT_LOVELACE;
 const MIN_PLAIN_UTXO_LOVELACE = 1_500_000n;
 
 /** Generous exUnits for our lightweight Aiken validators during Pass 1 draft build. */
@@ -243,7 +245,7 @@ export type CreateProtectedWalletResult = {
 
 export type PreparedTransfer = {
   kind: "everyday" | "protected";
-  balanceLabel: "Everyday (not quantum-safe)" | "Protected";
+  balanceLabel: "Spending" | "Protected";
   actionLabel: string;
   recipient: string;
   amountLovelace: bigint;
@@ -1102,8 +1104,11 @@ export class CetoneProtocol {
       const remainingAll = subtractAssets(totalIn, payoutAssets);
       const remLov = getLovelace(remainingAll);
       if (remLov < MIN_NFT_UTXO_LOVELACE) {
+        const keepAda = Number(MIN_NFT_UTXO_LOVELACE) / 1_000_000;
+        const haveAda = Number(getLovelace(totalIn)) / 1_000_000;
+        const maxAda = Math.max(0, haveAda - keepAda);
         throw new Error(
-          `Protected wallet must keep at least ${MIN_NFT_UTXO_LOVELACE} lovelace alongside the wallet NFT`,
+          `Protected must keep ${keepAda.toFixed(0)} ADA in the vault. You have ${haveAda.toFixed(6)} ADA, so at most ${maxAda.toFixed(6)} ADA can leave.`,
         );
       }
 
@@ -1248,7 +1253,7 @@ export class CetoneProtocol {
     const { sizeBytes, feeLovelace } = inspectTxMetrics(built.tx);
     return {
       kind: "everyday",
-      balanceLabel: "Everyday (not quantum-safe)",
+      balanceLabel: "Spending",
       actionLabel,
       recipient: to,
       amountLovelace: lovelace,
@@ -1843,7 +1848,7 @@ export class CetoneProtocol {
         datum,
         prepared: {
           kind: "everyday",
-          balanceLabel: "Everyday (not quantum-safe)",
+          balanceLabel: "Spending",
           actionLabel: "Create Swap Order",
           recipient: this.swapOrderAddress,
           amountLovelace: params.offeredLovelace,
@@ -2057,7 +2062,7 @@ export class CetoneProtocol {
       const { sizeBytes, feeLovelace } = inspectTxMetrics(built.tx);
       return {
         kind: "everyday",
-        balanceLabel: "Everyday (not quantum-safe)",
+        balanceLabel: "Spending",
         actionLabel: "Cancel Swap Order",
         recipient: dest,
         amountLovelace,
@@ -2302,7 +2307,7 @@ export class CetoneProtocol {
     const { sizeBytes, feeLovelace } = inspectTxMetrics(built.tx);
     const prepared: PreparedTransfer = {
       kind: "everyday",
-      balanceLabel: "Everyday (not quantum-safe)",
+      balanceLabel: "Spending",
       actionLabel: "Create Stream",
       recipient: this.vestingAddress,
       amountLovelace: lockLovelace,
@@ -2506,7 +2511,7 @@ export class CetoneProtocol {
     const { sizeBytes, feeLovelace } = inspectTxMetrics(built.tx);
     return {
       kind: "everyday",
-      balanceLabel: "Everyday (not quantum-safe)",
+      balanceLabel: "Spending",
       actionLabel: "Claim Stream",
       recipient,
       amountLovelace: claimedLovelace,
@@ -2613,7 +2618,7 @@ export class CetoneProtocol {
     const { sizeBytes, feeLovelace } = inspectTxMetrics(built.tx);
     return {
       kind: "everyday",
-      balanceLabel: "Everyday (not quantum-safe)",
+      balanceLabel: "Spending",
       actionLabel: "Reclaim Stream",
       recipient,
       amountLovelace: inputLov,

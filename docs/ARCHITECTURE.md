@@ -7,7 +7,7 @@ Cetone is a Cardano protocol monorepo: on-chain Aiken validators produce a CIP-5
 ```mermaid
 flowchart TB
   subgraph User
-    Browser[Browser · Operate UI]
+    Browser[Browser · Web wallet]
     Ext[Chrome MV3 CIP-30 Extension]
   end
 
@@ -66,7 +66,8 @@ Compiled artifacts live in `blueprint/plutus.json` (also mirrored under `on-chai
 
 ## Frontend & extension
 
-- **frontend/** — Vite + React: marketing site + Operate wallet (Chat, Balances, Swap, Streams, Stake, Pay, Settings).
+- **frontend/** — Vite + React: marketing site + wallet (Chat, Balances, Swap, Streams, Stake, Pay, Settings).
+- **extension/** — Chrome MV3 CIP-30 Spending account; website session bridge for passkey unlock.
 - **extension/** — MV3 service worker + popup UI; Everyday CIP-30 provider; passkey / website-bridge unlock.
 
 ## Trust boundaries
